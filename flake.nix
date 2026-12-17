@@ -176,13 +176,10 @@
           };
         };
 
-        # Go CLI Package
-        mcp-box-cli = pkgs.buildGoModule {
-          pname = "mcp-box";
-          version = "1.0.1";
-          src = ./src/go;
-          vendorHash = null;
-        };
+        # Go CLI Package. Defined in package.nix so default.nix builds the same
+        # thing; keeping a second copy here is how default.nix drifted into
+        # referencing a ./mcp-box script that no longer exists.
+        mcp-box-cli = pkgs.callPackage ./package.nix { };
 
       in
       {

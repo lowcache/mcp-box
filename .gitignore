@@ -20,6 +20,9 @@ result-*
 *.swp
 .DS_Store
 
+# Local, machine-specific Claude Code settings — not shared config.
+.claude/settings.local.json
+
 # Local agent working memory — candid internal strategy notes, kept out of the
 # public repo. Persist on disk, never published. Remove these lines to track them.
 /.memory/

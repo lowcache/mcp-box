@@ -11,6 +11,12 @@ import (
 
 var supportedServers = []string{"sqlite", "shell", "filesystem", "fetch"}
 
+// version is stamped at build time with -ldflags "-X main.version=<v>". The
+// packaging is the single source of truth for it, so a released binary cannot
+// disagree with the derivation that produced it. "dev" is what a plain
+// `go build` in a checkout reports.
+var version = "dev"
+
 func usage() {
 	fmt.Printf(`mcp-box: Turnkey immutable and isolated Linux sandboxes for MCP servers.
 
@@ -22,6 +28,7 @@ Commands:
   run <server> [options] -- [arg] Run the sandboxed MCP server with strict isolation.
   list                            List pre-configured MCP servers.
   config <server> [options]       Generate a Claude Desktop/OpenClaw configuration JSON.
+  version                         Print the mcp-box version.
   help                            Show this help menu.
 
 Run Options:
@@ -353,6 +360,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
+	case "version", "-v", "--version":
+		fmt.Printf("mcp-box %s\n", version)
 	case "help", "-h", "--help":
 		usage()
 	default:
