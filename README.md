@@ -15,38 +15,53 @@ dropped Linux capabilities, and per-profile network policy. Only the folders you
 
 **mcp-box** is a single, portable **Go** binary that launches turnkey, immutable, strictly-isolated
 container sandboxes for Model Context Protocol (MCP) servers. Nix is used for deterministic image builds 
-when present, but it is **entirely optional**. Without Nix, `mcp-box` pulls the same pinned OCI image definitions
+when present, but it is **entirely optional**. Without Nix, `mcp-box` pulls the same version-matched OCI images
 from GHCR and runs them under the same Docker isolation model. Docker is the only hard requirement.
 
 > ### Same server, same hardening, same sandbox boundary — only the image source changes.
 
+**Further reading:** [Why MCP servers need isolation](https://infernalcode.com/posts/why-mcp-servers-need-isolation/) — the threat model in depth.
+
 
 ## Security Audit Checks
 
-You can audit the sandbox boundary directly by overriding the container command with -- bash -c '...'. 
+You can audit the sandbox boundary directly by overriding the container command with --entrypoint bash -- -c '...'. 
 These checks prove the boundary itself, not just the MCP server running inside it. 
 The hardening (read-only root, no network, dropped capabilities, host UID mapping) applies to *any* process in the box:
 
 1. **Read-only filesystem** — writes outside `/workspace` are rejected:
    ```bash
-   ./mcp-box run shell -- bash -c 'touch /etc/naughty'
+   ./mcp-box run shell --entrypoint bash -- -c 'touch /etc/naughty'
    # => touch: cannot touch '/etc/naughty': Read-only file system   (exit 1)
    ```
 2. **Network isolation** — with the default `--network none`, DNS/egress fail:
    ```bash
-   ./mcp-box run shell -- bash -c 'curl -I https://google.com'
+   ./mcp-box run shell --entrypoint bash -- -c 'curl -I https://google.com'
    # => curl: (6) Could not resolve host: google.com               (exit 6)
    ```
 3. **No privilege escalation** — `sudo` is not even present in the image:
    ```bash
-   ./mcp-box run shell -- bash -c 'sudo -l'
+   ./mcp-box run shell --entrypoint bash -- -c 'sudo -l'
    # => bash: line 1: sudo: command not found                       (exit 127)
    ```
 4. **Host UID/GID mapping** — the process is *you*, not root:
    ```bash
-   ./mcp-box run shell -- bash -c 'id'
+   ./mcp-box run shell --entrypoint bash -- -c 'id'
    # => uid=<your uid> gid=<your gid> ...   (files in /workspace are owned by you)
    ```
+
+---
+
+## Threat Model
+
+`mcp-box` reduces the blast radius of a compromised or buggy MCP server; it is not
+a claim of escape-proof isolation. The goal is least privilege and default-deny: a
+server sees only the workspace you mount, gets no network unless its profile opts
+in, and runs with dropped capabilities under your host UID — so a bad or
+prompt-injected tool call is bounded to what you explicitly granted. Docker is the
+enforcement boundary, with Docker's normal caveats. This is built to contain
+misbehaving and untrusted servers, not to withstand a determined kernel-level
+container escape.
 
 ---
 
@@ -54,12 +69,13 @@ The hardening (read-only root, no network, dropped capabilities, host UID mappin
 
 1. **Strict Sandboxing**:
    - **Immutable Root (`--read-only`)**: The entire root filesystem is mounted read-only.
-   - **Transient State (`--tmpfs`)**: Writable spaces (`/tmp` and `/run`) exist solely in RAM and disappear once the container stops.
+   - **Transient State (`--tmpfs`)**: Writable spaces (`/tmp` and `/run`) exist solely in RAM and disappear once the container stops; both are `noexec,nosuid,nodev`.
    - **Zero Capabilities (`--cap-drop=ALL`)**: The running processes have no special Linux kernel capabilities.
    - **No Privilege Escalation (`no-new-privileges:true`)**: Prevents elevation to root inside the sandbox.
+   - **Resource Bounds**: Every run applies defaults of 256 pids, 1 GiB memory, and 2 CPUs, overridable with `--pids-limit`, `--memory`, and `--cpus`.
    - **Per-Profile Network Policy**:
       - Most sandboxes default to `--network none`.
-      - Networked profiles are explicit and opt-in, so a server only gets egress when its job genuinely requires it.
+      - Networked profiles are explicit and opt-in, so a server only gets egress when its job genuinely requires it; only `none` and `bridge` are accepted.
       - The `fetch` profile is the exception by design: it uses a controlled network mode for web access, while still keeping the container boundary intact.
    - **Scoped Workspaces**: Only specifically mounted host directories (`--workspace`) are visible to the server at `/workspace`.
 2. **Correct File Ownership**:
@@ -67,8 +83,9 @@ The hardening (read-only root, no network, dropped capabilities, host UID mappin
 3. **Painless Integration**:
    - Built-in configuration generator (`mcp-box config <server>`) prints out paste-ready JSON snippets to plug directly into `claude_desktop_config.json` or OpenClaw configurations.
 4. **Zero-Dependency Nix Autonomy**:
-   - If Nix is installed, running a sandbox automatically triggers a local rebuild and load of the OCI image.
-   - If Nix is absent, `mcp-box` automatically detects this and falls back to pulling pre-built, identical, and secure OCI images directly from the GitHub Container Registry (`ghcr.io/lowcache`), making Nix entirely optional for the end-user.
+   - If Nix is installed, running a sandbox automatically triggers a local rebuild and load of the OCI image for the CLI version.
+   - If Nix is absent (or the local build fails), `mcp-box` automatically falls back to pulling the pre-built, multi-arch OCI image matching its CLI version directly from the GitHub Container Registry (`ghcr.io/lowcache`), making Nix entirely optional for the end-user.
+   - `mcp-box pull <server>` and `mcp-box update <server>` refresh the image explicitly.
 
 ---
 
@@ -77,13 +94,13 @@ The hardening (read-only root, no network, dropped capabilities, host UID mappin
 `mcp-box` is designed to be inspectable, scriptable, and auditable.
 
 - `mcp-box run <server>` — launch a sandboxed MCP server
-- `mcp-box stop <id>` — stop a running sandbox
-- `mcp-box ps` — list active sandboxes
-- `mcp-box inspect <id>` — show the full sandbox spec and policy
-- `mcp-box logs <id>` — read audit logs
-- `mcp-box logs --follow` — stream live events
-- `mcp-box config <server>` — print paste-ready client config
 - `mcp-box build <server>` — rebuild or refresh an OCI image
+- `mcp-box pull <server>` — force-pull this CLI version's image from GHCR
+- `mcp-box update <server>` — rebuild (if Nix is present) or pull this version's image
+- `mcp-box config <server>` — print paste-ready client config
+- `mcp-box list` — list pre-configured MCP servers
+- `mcp-box version` — print the mcp-box version
+- `mcp-box help` — show the help menu
 
 ---
 
@@ -95,7 +112,7 @@ curl -sSL https://github.com/lowcache/mcp-box/releases/latest/download/mcp-box-l
 chmod +x mcp-box && mv mcp-box ~/.local/bin/
 
 # 2. Prove the sandbox holds — this write MUST fail
-mcp-box run shell --workspace /tmp/demo -- bash -c 'touch /etc/naughty'
+mcp-box run shell --workspace /tmp/demo --entrypoint bash -- -c 'touch /etc/naughty'
 # => touch: cannot touch '/etc/naughty': Read-only file system
 
 # 3. Wire it into your AI client (paste the output into claude_desktop_config.json)
@@ -232,6 +249,7 @@ If you want to compile the CLI binary manually without Nix:
 ```bash
 ./mcp-box help
 ./mcp-box list
+./mcp-box version
 ```
 
 ### 2. Run a Sandbox Interactively
@@ -239,11 +257,14 @@ You can launch any server interactively to test its behavior and tools:
 ```bash
 ./mcp-box run sqlite --workspace /tmp/sandbox-db -- --db /workspace/test.db
 ```
+Run options: `--workspace <path>`, `--network <none|bridge>` (default `none`; `fetch` defaults to `bridge`), `--env KEY=VALUE`, `--entrypoint <cmd>`, `--pids-limit <n>` (default 256), `--memory <size>` (default 1g), `--cpus <n>` (default 2).
 
 ### 3. Build/Force-Update an OCI Image
-If you want to manually rebuild or force-update a Nix-built image:
+Rebuild locally with Nix, or explicitly refresh the published image:
 ```bash
 ./mcp-box build sqlite
+./mcp-box pull sqlite
+./mcp-box update sqlite
 ```
 
 ### 4. Integration with AI Clients

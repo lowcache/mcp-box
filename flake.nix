@@ -52,7 +52,7 @@
               sqlite-server-pkg
             ];
             config = {
-              Cmd = [
+              Entrypoint = [
                 "python3"
                 "/app/server.py"
               ];
@@ -90,7 +90,7 @@
               shell-server-pkg
             ];
             config = {
-              Cmd = [
+              Entrypoint = [
                 "python3"
                 "/app/server.py"
               ];
@@ -128,10 +128,8 @@
               pkgs.coreutils
             ];
             config = {
-              Cmd = [
-                "mcp-server-filesystem"
-                "/workspace"
-              ];
+              Entrypoint = [ "mcp-server-filesystem" ];
+              Cmd = [ "/workspace" ];
               Env = [
                 "PATH=${
                   pkgs.lib.makeBinPath [
@@ -159,7 +157,7 @@
               pkgs.cacert
             ];
             config = {
-              Cmd = [ "mcp-server-fetch" ];
+              Entrypoint = [ "mcp-server-fetch" ];
               Env = [
                 "PATH=${
                   pkgs.lib.makeBinPath [
@@ -176,13 +174,10 @@
           };
         };
 
-        # Go CLI Package
-        mcp-box-cli = pkgs.buildGoModule {
-          pname = "mcp-box";
-          version = "1.0.1";
-          src = ./src/go;
-          vendorHash = null;
-        };
+        # Go CLI Package. Defined in package.nix so default.nix builds the same
+        # thing; keeping a second copy here is how default.nix drifted into
+        # referencing a ./mcp-box script that no longer exists.
+        mcp-box-cli = pkgs.callPackage ./package.nix { };
 
       in
       {
