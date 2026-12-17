@@ -20,6 +20,8 @@ from GHCR and runs them under the same Docker isolation model. Docker is the onl
 
 > ### Same server, same hardening, same sandbox boundary — only the image source changes.
 
+**Further reading:** [Why MCP servers need isolation](https://infernalcode.com/posts/why-mcp-servers-need-isolation/) — the threat model in depth.
+
 
 ## Security Audit Checks
 
@@ -47,6 +49,19 @@ The hardening (read-only root, no network, dropped capabilities, host UID mappin
    ./mcp-box run shell -- bash -c 'id'
    # => uid=<your uid> gid=<your gid> ...   (files in /workspace are owned by you)
    ```
+
+---
+
+## Threat Model
+
+`mcp-box` reduces the blast radius of a compromised or buggy MCP server; it is not
+a claim of escape-proof isolation. The goal is least privilege and default-deny: a
+server sees only the workspace you mount, gets no network unless its profile opts
+in, and runs with dropped capabilities under your host UID — so a bad or
+prompt-injected tool call is bounded to what you explicitly granted. Docker is the
+enforcement boundary, with Docker's normal caveats. This is built to contain
+misbehaving and untrusted servers, not to withstand a determined kernel-level
+container escape.
 
 ---
 
@@ -232,6 +247,7 @@ If you want to compile the CLI binary manually without Nix:
 ```bash
 ./mcp-box help
 ./mcp-box list
+./mcp-box version
 ```
 
 ### 2. Run a Sandbox Interactively
