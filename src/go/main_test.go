@@ -110,6 +110,18 @@ func TestParseRunArgs(t *testing.T) {
 			args:    []string{"-e"},
 			wantErr: true,
 		},
+		{
+			name:   "entrypoint parsed",
+			server: "shell",
+			args:   []string{"--entrypoint", "bash", "--", "-c", "true"},
+			want:   runConfig{network: "none", entrypoint: "bash", serverArgs: []string{"-c", "true"}},
+		},
+		{
+			name:    "entrypoint without value errors",
+			server:  "shell",
+			args:    []string{"--entrypoint"},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {

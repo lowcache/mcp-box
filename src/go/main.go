@@ -35,6 +35,7 @@ Run Options:
   -w, --workspace <path>          Host directory to mount at /workspace (Default: none)
   -n, --network <none|bridge>     Network access mode (Default: none, except fetch defaults to bridge)
   -e, --env KEY=VALUE             Pass custom environment variable (Can be used multiple times)
+      --entrypoint <cmd>          Override the server command (debugging; args after -- go to <cmd>)
 
 Example:
   %s run sqlite --workspace /tmp/test-db -- --db /workspace/test.db
@@ -116,6 +117,7 @@ type runConfig struct {
 	workspace  string
 	network    string
 	envs       []string
+	entrypoint string
 	serverArgs []string
 }
 
@@ -156,6 +158,12 @@ func parseRunArgs(server string, runArgs []string) (runConfig, error) {
 				return runConfig{}, fmt.Errorf("error: env requires an argument")
 			}
 			cfg.envs = append(cfg.envs, runArgs[i+1])
+			i++
+		case "--entrypoint":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: entrypoint requires an argument")
+			}
+			cfg.entrypoint = runArgs[i+1]
 			i++
 		case "--":
 			cfg.serverArgs = runArgs[i+1:]
@@ -247,6 +255,10 @@ func cmdRun(server string, runArgs []string) error {
 
 	for _, env := range cfg.envs {
 		dockerArgs = append(dockerArgs, "-e", env)
+	}
+
+	if cfg.entrypoint != "" {
+		dockerArgs = append(dockerArgs, "--entrypoint", cfg.entrypoint)
 	}
 
 	dockerArgs = append(dockerArgs, imageName)

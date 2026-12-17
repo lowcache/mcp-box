@@ -87,4 +87,10 @@ def describe_table(table_name: str) -> str:
         return f"Error describing table: {e}"
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--db", default=DB_PATH)
+    args = parser.parse_args()
+    DB_PATH = args.db
     mcp.run()

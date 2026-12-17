@@ -25,28 +25,28 @@ from GHCR and runs them under the same Docker isolation model. Docker is the onl
 
 ## Security Audit Checks
 
-You can audit the sandbox boundary directly by overriding the container command with -- bash -c '...'. 
+You can audit the sandbox boundary directly by overriding the container command with --entrypoint bash -- -c '...'. 
 These checks prove the boundary itself, not just the MCP server running inside it. 
 The hardening (read-only root, no network, dropped capabilities, host UID mapping) applies to *any* process in the box:
 
 1. **Read-only filesystem** — writes outside `/workspace` are rejected:
    ```bash
-   ./mcp-box run shell -- bash -c 'touch /etc/naughty'
+   ./mcp-box run shell --entrypoint bash -- -c 'touch /etc/naughty'
    # => touch: cannot touch '/etc/naughty': Read-only file system   (exit 1)
    ```
 2. **Network isolation** — with the default `--network none`, DNS/egress fail:
    ```bash
-   ./mcp-box run shell -- bash -c 'curl -I https://google.com'
+   ./mcp-box run shell --entrypoint bash -- -c 'curl -I https://google.com'
    # => curl: (6) Could not resolve host: google.com               (exit 6)
    ```
 3. **No privilege escalation** — `sudo` is not even present in the image:
    ```bash
-   ./mcp-box run shell -- bash -c 'sudo -l'
+   ./mcp-box run shell --entrypoint bash -- -c 'sudo -l'
    # => bash: line 1: sudo: command not found                       (exit 127)
    ```
 4. **Host UID/GID mapping** — the process is *you*, not root:
    ```bash
-   ./mcp-box run shell -- bash -c 'id'
+   ./mcp-box run shell --entrypoint bash -- -c 'id'
    # => uid=<your uid> gid=<your gid> ...   (files in /workspace are owned by you)
    ```
 
@@ -92,13 +92,11 @@ container escape.
 `mcp-box` is designed to be inspectable, scriptable, and auditable.
 
 - `mcp-box run <server>` — launch a sandboxed MCP server
-- `mcp-box stop <id>` — stop a running sandbox
-- `mcp-box ps` — list active sandboxes
-- `mcp-box inspect <id>` — show the full sandbox spec and policy
-- `mcp-box logs <id>` — read audit logs
-- `mcp-box logs --follow` — stream live events
-- `mcp-box config <server>` — print paste-ready client config
 - `mcp-box build <server>` — rebuild or refresh an OCI image
+- `mcp-box config <server>` — print paste-ready client config
+- `mcp-box list` — list pre-configured MCP servers
+- `mcp-box version` — print the mcp-box version
+- `mcp-box help` — show the help menu
 
 ---
 
@@ -110,7 +108,7 @@ curl -sSL https://github.com/lowcache/mcp-box/releases/latest/download/mcp-box-l
 chmod +x mcp-box && mv mcp-box ~/.local/bin/
 
 # 2. Prove the sandbox holds — this write MUST fail
-mcp-box run shell --workspace /tmp/demo -- bash -c 'touch /etc/naughty'
+mcp-box run shell --workspace /tmp/demo --entrypoint bash -- -c 'touch /etc/naughty'
 # => touch: cannot touch '/etc/naughty': Read-only file system
 
 # 3. Wire it into your AI client (paste the output into claude_desktop_config.json)

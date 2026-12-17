@@ -8,7 +8,7 @@
 #
 # What it demonstrates: the container hardening (read-only root, no network,
 # dropped caps) applies to ANY process in the box, so we run plain commands via
-# `-- bash -c '...'` to prove the boundary holds. (The real product runs an MCP
+# `--entrypoint bash -- -c '...'` to prove the boundary holds. (The real product runs an MCP
 # server over stdio inside this same box; the isolation shown here is what wraps
 # it.)
 #
@@ -20,7 +20,7 @@
 #
 # Requirements: mcp-box on PATH (or ./mcp-box), Docker running, and the `shell`
 # image already present. Pre-warm it before recording so the cast is tight:
-#   mcp-box build shell      (Nix)   or   mcp-box run shell -- true   (pulls from GHCR)
+#   mcp-box build shell      (Nix)   or   mcp-box run shell --entrypoint true   (pulls from GHCR)
 
 set -u
 
@@ -46,16 +46,16 @@ printf '\033[1;36m# mcp-box — your AI agent runs its tools in a "locked" box.\
 sleep 1
 
 printf '\n\033[1;36m# Need a readable & writable workspace? You chose it:\033[0m\n'
-step "$MCP_BOX" run shell --workspace "$WORKDIR" -- \
-  bash -c 'echo hello > /workspace/ok.txt && cat /workspace/ok.txt'
+step "$MCP_BOX" run shell --workspace "$WORKDIR" --entrypoint bash -- \
+  -c 'echo hello > /workspace/ok.txt && cat /workspace/ok.txt'
 
 printf '\n\033[1;36m# Escaping the box is NOT a possibility — the root file system is read-only:\033[0m\n'
-step "$MCP_BOX" run shell --workspace "$WORKDIR" -- \
-  bash -c 'touch /etc/naughty'
+step "$MCP_BOX" run shell --workspace "$WORKDIR" --entrypoint bash -- \
+  -c 'touch /etc/naughty'
 
 printf '\n\033[1;36m# PLUS no network by default, so a tool has nowhere to send your data:\033[0m\n'
-step "$MCP_BOX" run shell --workspace "$WORKDIR" -- \
-  bash -c 'curl -sS -m 5 https://example.com'
+step "$MCP_BOX" run shell --workspace "$WORKDIR" --entrypoint bash -- \
+  -c 'curl -sS -m 5 https://example.com'
 
 printf '\n\033[1;32m# Your host, configs, and keys stay untouched & out of reach.\033[0m\n'
 sleep 1

@@ -52,7 +52,7 @@
               sqlite-server-pkg
             ];
             config = {
-              Cmd = [
+              Entrypoint = [
                 "python3"
                 "/app/server.py"
               ];
@@ -90,7 +90,7 @@
               shell-server-pkg
             ];
             config = {
-              Cmd = [
+              Entrypoint = [
                 "python3"
                 "/app/server.py"
               ];
@@ -128,10 +128,8 @@
               pkgs.coreutils
             ];
             config = {
-              Cmd = [
-                "mcp-server-filesystem"
-                "/workspace"
-              ];
+              Entrypoint = [ "mcp-server-filesystem" ];
+              Cmd = [ "/workspace" ];
               Env = [
                 "PATH=${
                   pkgs.lib.makeBinPath [
@@ -159,7 +157,7 @@
               pkgs.cacert
             ];
             config = {
-              Cmd = [ "mcp-server-fetch" ];
+              Entrypoint = [ "mcp-server-fetch" ];
               Env = [
                 "PATH=${
                   pkgs.lib.makeBinPath [
