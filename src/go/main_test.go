@@ -2,7 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -39,52 +42,216 @@ func TestParseRunArgs(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name:   "defaults: isolated server gets no network",
+			name:   "defaults: isolated server gets no network and resource limits",
 			server: "sqlite",
 			args:   nil,
-			want:   runConfig{network: "none"},
+			want: runConfig{
+				network:   "none",
+				pidsLimit: defaultPidsLimit,
+				memory:    defaultMemory,
+				cpus:      defaultCPUs,
+			},
 		},
 		{
 			name:   "fetch defaults to bridge network",
 			server: "fetch",
 			args:   nil,
-			want:   runConfig{network: "bridge"},
+			want: runConfig{
+				network:   "bridge",
+				pidsLimit: defaultPidsLimit,
+				memory:    defaultMemory,
+				cpus:      defaultCPUs,
+			},
 		},
 		{
 			name:   "workspace long flag",
 			server: "sqlite",
 			args:   []string{"--workspace", "/tmp/db"},
-			want:   runConfig{workspace: "/tmp/db", network: "none"},
+			want: runConfig{
+				workspace: "/tmp/db",
+				network:   "none",
+				pidsLimit: defaultPidsLimit,
+				memory:    defaultMemory,
+				cpus:      defaultCPUs,
+			},
 		},
 		{
 			name:   "workspace short flag",
 			server: "sqlite",
 			args:   []string{"-w", "/tmp/db"},
-			want:   runConfig{workspace: "/tmp/db", network: "none"},
+			want: runConfig{
+				workspace: "/tmp/db",
+				network:   "none",
+				pidsLimit: defaultPidsLimit,
+				memory:    defaultMemory,
+				cpus:      defaultCPUs,
+			},
 		},
 		{
 			name:   "explicit network overrides default",
 			server: "fetch",
 			args:   []string{"--network", "none"},
-			want:   runConfig{network: "none"},
+			want: runConfig{
+				network:   "none",
+				pidsLimit: defaultPidsLimit,
+				memory:    defaultMemory,
+				cpus:      defaultCPUs,
+			},
+		},
+		{
+			name:   "bridge is accepted for a normally isolated server",
+			server: "shell",
+			args:   []string{"-n", "bridge"},
+			want: runConfig{
+				network:   "bridge",
+				pidsLimit: defaultPidsLimit,
+				memory:    defaultMemory,
+				cpus:      defaultCPUs,
+			},
+		},
+		{
+			name:    "host network is rejected",
+			server:  "shell",
+			args:    []string{"--network", "host"},
+			wantErr: true,
+		},
+		{
+			name:    "container network is rejected",
+			server:  "shell",
+			args:    []string{"--network", "container:other"},
+			wantErr: true,
+		},
+		{
+			name:    "empty network is rejected",
+			server:  "shell",
+			args:    []string{"--network", ""},
+			wantErr: true,
 		},
 		{
 			name:   "multiple env vars accumulate",
 			server: "shell",
-			args:   []string{"-e", "FOO=1", "--env", "BAR=2"},
-			want:   runConfig{network: "none", envs: []string{"FOO=1", "BAR=2"}},
+			args:   []string{"-e", "FOO=1", "--env", "BAR=a=b"},
+			want: runConfig{
+				network:   "none",
+				envs:      []string{"FOO=1", "BAR=a=b"},
+				pidsLimit: defaultPidsLimit,
+				memory:    defaultMemory,
+				cpus:      defaultCPUs,
+			},
+		},
+		{
+			name:    "env without equals is rejected",
+			server:  "shell",
+			args:    []string{"-e", "HOME"},
+			wantErr: true,
+		},
+		{
+			name:    "env with empty key is rejected",
+			server:  "shell",
+			args:    []string{"-e", "=value"},
+			wantErr: true,
+		},
+		{
+			name:   "entrypoint parsed",
+			server: "shell",
+			args:   []string{"--entrypoint", "bash", "--", "-c", "id"},
+			want: runConfig{
+				network:    "none",
+				entrypoint: "bash",
+				pidsLimit:  defaultPidsLimit,
+				memory:     defaultMemory,
+				cpus:       defaultCPUs,
+				serverArgs: []string{"-c", "id"},
+			},
+		},
+		{
+			name:    "empty entrypoint is rejected",
+			server:  "shell",
+			args:    []string{"--entrypoint", ""},
+			wantErr: true,
+		},
+		{
+			name:   "resource limits override defaults",
+			server: "sqlite",
+			args:   []string{"--pids-limit", "64", "--memory", "512m", "--cpus", "1.5"},
+			want: runConfig{
+				network:   "none",
+				pidsLimit: "64",
+				memory:    "512m",
+				cpus:      "1.5",
+			},
+		},
+		{
+			name:   "memory suffix is case-insensitive",
+			server: "sqlite",
+			args:   []string{"--memory", "2G"},
+			want: runConfig{
+				network:   "none",
+				pidsLimit: defaultPidsLimit,
+				memory:    "2G",
+				cpus:      defaultCPUs,
+			},
+		},
+		{
+			name:    "zero pids-limit is rejected",
+			server:  "sqlite",
+			args:    []string{"--pids-limit", "0"},
+			wantErr: true,
+		},
+		{
+			name:    "non-numeric pids-limit is rejected",
+			server:  "sqlite",
+			args:    []string{"--pids-limit", "many"},
+			wantErr: true,
+		},
+		{
+			name:    "zero memory is rejected",
+			server:  "sqlite",
+			args:    []string{"--memory", "0"},
+			wantErr: true,
+		},
+		{
+			name:    "malformed memory is rejected",
+			server:  "sqlite",
+			args:    []string{"--memory", "1.5g"},
+			wantErr: true,
+		},
+		{
+			name:    "zero cpus is rejected",
+			server:  "sqlite",
+			args:    []string{"--cpus", "0"},
+			wantErr: true,
+		},
+		{
+			name:    "non-numeric cpus is rejected",
+			server:  "sqlite",
+			args:    []string{"--cpus", "two"},
+			wantErr: true,
 		},
 		{
 			name:   "double-dash forwards remaining args verbatim",
 			server: "sqlite",
 			args:   []string{"-w", "/tmp/db", "--", "--db", "/workspace/test.db"},
-			want:   runConfig{workspace: "/tmp/db", network: "none", serverArgs: []string{"--db", "/workspace/test.db"}},
+			want: runConfig{
+				workspace:  "/tmp/db",
+				network:    "none",
+				pidsLimit:  defaultPidsLimit,
+				memory:     defaultMemory,
+				cpus:       defaultCPUs,
+				serverArgs: []string{"--db", "/workspace/test.db"},
+			},
 		},
 		{
 			name:   "flags after double-dash are not interpreted as options",
 			server: "shell",
 			args:   []string{"--", "--network", "bridge", "-w", "x"},
-			want:   runConfig{network: "none", serverArgs: []string{"--network", "bridge", "-w", "x"}},
+			want: runConfig{
+				network:    "none",
+				pidsLimit:  defaultPidsLimit,
+				memory:     defaultMemory,
+				cpus:       defaultCPUs,
+				serverArgs: []string{"--network", "bridge", "-w", "x"},
+			},
 		},
 		{
 			name:    "unknown option errors",
@@ -111,15 +278,21 @@ func TestParseRunArgs(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:   "entrypoint parsed",
-			server: "shell",
-			args:   []string{"--entrypoint", "bash", "--", "-c", "true"},
-			want:   runConfig{network: "none", entrypoint: "bash", serverArgs: []string{"-c", "true"}},
+			name:    "pids-limit without value errors",
+			server:  "sqlite",
+			args:    []string{"--pids-limit"},
+			wantErr: true,
 		},
 		{
-			name:    "entrypoint without value errors",
-			server:  "shell",
-			args:    []string{"--entrypoint"},
+			name:    "memory without value errors",
+			server:  "sqlite",
+			args:    []string{"--memory"},
+			wantErr: true,
+		},
+		{
+			name:    "cpus without value errors",
+			server:  "sqlite",
+			args:    []string{"--cpus"},
 			wantErr: true,
 		},
 	}
@@ -143,32 +316,156 @@ func TestParseRunArgs(t *testing.T) {
 	}
 }
 
-// TestConfigJSONShape verifies the structure cmdConfig emits stays compatible
-// with what Claude Desktop / OpenClaw expect: a top-level "mcpServers" map
-// keyed by "mcp-box-<server>" with "command" and "args".
-func TestConfigJSONShape(t *testing.T) {
-	type mcpServerConfig struct {
-		Command string   `json:"command"`
-		Args    []string `json:"args"`
-	}
-	type clientConfig struct {
-		McpServers map[string]mcpServerConfig `json:"mcpServers"`
+func TestImageNaming(t *testing.T) {
+	old := version
+	t.Cleanup(func() { version = old })
+
+	tests := []struct {
+		version      string
+		wantTag      string
+		wantLocal    string
+		wantRegistry string
+		wantFlake    string
+	}{
+		{
+			version:      "dev",
+			wantTag:      "latest",
+			wantLocal:    "mcp-box-sqlite:latest",
+			wantRegistry: "ghcr.io/lowcache/mcp-box-sqlite:latest",
+			wantFlake:    ".#sqlite",
+		},
+		{
+			version:      "1.1.0",
+			wantTag:      "1.1.0",
+			wantLocal:    "mcp-box-sqlite:1.1.0",
+			wantRegistry: "ghcr.io/lowcache/mcp-box-sqlite:1.1.0",
+			wantFlake:    "github:lowcache/mcp-box/v1.1.0#sqlite",
+		},
+		{
+			version:      "v1.1.0",
+			wantTag:      "1.1.0",
+			wantLocal:    "mcp-box-sqlite:1.1.0",
+			wantRegistry: "ghcr.io/lowcache/mcp-box-sqlite:1.1.0",
+			wantFlake:    "github:lowcache/mcp-box/v1.1.0#sqlite",
+		},
 	}
 
-	cfg := clientConfig{
-		McpServers: map[string]mcpServerConfig{
-			"mcp-box-sqlite": {
-				Command: "/usr/local/bin/mcp-box",
-				Args:    []string{"run", "sqlite", "--workspace", "/ws"},
-			},
-		},
+	for _, tt := range tests {
+		version = tt.version
+		if got := imageTag(); got != tt.wantTag {
+			t.Errorf("version %q: imageTag() = %q, want %q", tt.version, got, tt.wantTag)
+		}
+		if got := localImageName("sqlite"); got != tt.wantLocal {
+			t.Errorf("version %q: localImageName() = %q, want %q", tt.version, got, tt.wantLocal)
+		}
+		if got := registryImageName("sqlite"); got != tt.wantRegistry {
+			t.Errorf("version %q: registryImageName() = %q, want %q", tt.version, got, tt.wantRegistry)
+		}
+		if got := flakeImageRef("sqlite"); got != tt.wantFlake {
+			t.Errorf("version %q: flakeImageRef() = %q, want %q", tt.version, got, tt.wantFlake)
+		}
+	}
+}
+
+func TestDockerRunArgs(t *testing.T) {
+	cfg, err := parseRunArgs("shell", []string{
+		"-e", "FOO=1",
+		"--entrypoint", "bash",
+		"--", "-c", "id",
+	})
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+
+	args := dockerRunArgs(cfg, "mcp-box-shell:latest", "type=bind,source=/tmp/ws,target=/workspace")
+	joined := strings.Join(args, " ")
+
+	required := []string{
+		"--init",
+		"--pull=never",
+		"--read-only",
+		"--tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m",
+		"--tmpfs /run:rw,noexec,nosuid,nodev,size=16m",
+		"--cap-drop=ALL",
+		"--security-opt no-new-privileges:true",
+		fmt.Sprintf("--user %d:%d", os.Getuid(), os.Getgid()),
+		"--network none",
+		"--pids-limit " + defaultPidsLimit,
+		"--memory " + defaultMemory,
+		"--cpus " + defaultCPUs,
+		"--mount type=bind,source=/tmp/ws,target=/workspace",
+		"-e FOO=1",
+		"--entrypoint bash",
+	}
+	for _, want := range required {
+		if !strings.Contains(joined, want) {
+			t.Errorf("dockerRunArgs missing %q in: %s", want, joined)
+		}
+	}
+
+	// The image must come after options, and server args after the image.
+	imageIdx := -1
+	for i, a := range args {
+		if a == "mcp-box-shell:latest" {
+			imageIdx = i
+			break
+		}
+	}
+	if imageIdx == -1 {
+		t.Fatalf("image name missing from args: %v", args)
+	}
+	if got := args[imageIdx+1:]; !reflect.DeepEqual(got, []string{"-c", "id"}) {
+		t.Errorf("server args after image = %v, want [-c id]", got)
+	}
+	entryIdx := -1
+	for i, a := range args {
+		if a == "--entrypoint" {
+			entryIdx = i
+		}
+	}
+	if entryIdx == -1 || entryIdx > imageIdx {
+		t.Errorf("--entrypoint must precede image (entrypoint %d, image %d)", entryIdx, imageIdx)
+	}
+}
+
+func TestBuildClientConfig(t *testing.T) {
+	cfg, err := buildClientConfig("sqlite", "/usr/local/bin/mcp-box")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	srv, ok := cfg.McpServers["mcp-box-sqlite"]
+	if !ok {
+		t.Fatalf("missing mcp-box-sqlite key: %+v", cfg)
+	}
+	if srv.Command != "/usr/local/bin/mcp-box" {
+		t.Errorf("command = %q, want /usr/local/bin/mcp-box", srv.Command)
+	}
+	wantArgs := []string{
+		"run", "sqlite",
+		"--workspace", "/absolute/path/to/your/workspace",
+		"--", "--db", "/workspace/db.sqlite",
+	}
+	if !reflect.DeepEqual(srv.Args, wantArgs) {
+		t.Errorf("args = %v, want %v", srv.Args, wantArgs)
+	}
+
+	fsCfg, err := buildClientConfig("filesystem", "/bin/mcp-box")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	fsArgs := fsCfg.McpServers["mcp-box-filesystem"].Args
+	if got := fsArgs[len(fsArgs)-2:]; !reflect.DeepEqual(got, []string{"--", "/workspace"}) {
+		t.Errorf("filesystem trailing args = %v, want [-- /workspace]", got)
+	}
+
+	if _, err := buildClientConfig("nope", "/bin/mcp-box"); err == nil {
+		t.Error("expected error for unknown server")
 	}
 
 	out, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal failed: %v", err)
 	}
-
 	var round map[string]map[string]struct {
 		Command string   `json:"command"`
 		Args    []string `json:"args"`
@@ -176,15 +473,7 @@ func TestConfigJSONShape(t *testing.T) {
 	if err := json.Unmarshal(out, &round); err != nil {
 		t.Fatalf("unmarshal failed: %v", err)
 	}
-
-	srv, ok := round["mcpServers"]["mcp-box-sqlite"]
-	if !ok {
+	if _, ok := round["mcpServers"]["mcp-box-sqlite"]; !ok {
 		t.Fatalf("expected key mcpServers.mcp-box-sqlite in %s", out)
-	}
-	if srv.Command == "" {
-		t.Errorf("command must not be empty: %s", out)
-	}
-	if len(srv.Args) == 0 || srv.Args[0] != "run" {
-		t.Errorf("args must start with \"run\": %s", out)
 	}
 }

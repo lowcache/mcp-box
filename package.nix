@@ -12,7 +12,7 @@
 
 buildGoModule rec {
   pname = "mcp-box";
-  version = "1.0.2";
+  version = "1.1.0";
 
   src = ./src/go;
 

@@ -7,6 +7,10 @@ mcp-box-*-*
 *.test
 *.out
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Nix
 result
 result-*
@@ -27,3 +31,4 @@ result-*
 # public repo. Persist on disk, never published. Remove these lines to track them.
 /.memory/
 /.model/
+/CLAUDE.md

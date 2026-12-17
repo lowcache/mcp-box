@@ -15,7 +15,7 @@ dropped Linux capabilities, and per-profile network policy. Only the folders you
 
 **mcp-box** is a single, portable **Go** binary that launches turnkey, immutable, strictly-isolated
 container sandboxes for Model Context Protocol (MCP) servers. Nix is used for deterministic image builds 
-when present, but it is **entirely optional**. Without Nix, `mcp-box` pulls the same pinned OCI image definitions
+when present, but it is **entirely optional**. Without Nix, `mcp-box` pulls the same version-matched OCI images
 from GHCR and runs them under the same Docker isolation model. Docker is the only hard requirement.
 
 > ### Same server, same hardening, same sandbox boundary — only the image source changes.
@@ -69,12 +69,13 @@ container escape.
 
 1. **Strict Sandboxing**:
    - **Immutable Root (`--read-only`)**: The entire root filesystem is mounted read-only.
-   - **Transient State (`--tmpfs`)**: Writable spaces (`/tmp` and `/run`) exist solely in RAM and disappear once the container stops.
+   - **Transient State (`--tmpfs`)**: Writable spaces (`/tmp` and `/run`) exist solely in RAM and disappear once the container stops; both are `noexec,nosuid,nodev`.
    - **Zero Capabilities (`--cap-drop=ALL`)**: The running processes have no special Linux kernel capabilities.
    - **No Privilege Escalation (`no-new-privileges:true`)**: Prevents elevation to root inside the sandbox.
+   - **Resource Bounds**: Every run applies defaults of 256 pids, 1 GiB memory, and 2 CPUs, overridable with `--pids-limit`, `--memory`, and `--cpus`.
    - **Per-Profile Network Policy**:
       - Most sandboxes default to `--network none`.
-      - Networked profiles are explicit and opt-in, so a server only gets egress when its job genuinely requires it.
+      - Networked profiles are explicit and opt-in, so a server only gets egress when its job genuinely requires it; only `none` and `bridge` are accepted.
       - The `fetch` profile is the exception by design: it uses a controlled network mode for web access, while still keeping the container boundary intact.
    - **Scoped Workspaces**: Only specifically mounted host directories (`--workspace`) are visible to the server at `/workspace`.
 2. **Correct File Ownership**:
@@ -82,8 +83,9 @@ container escape.
 3. **Painless Integration**:
    - Built-in configuration generator (`mcp-box config <server>`) prints out paste-ready JSON snippets to plug directly into `claude_desktop_config.json` or OpenClaw configurations.
 4. **Zero-Dependency Nix Autonomy**:
-   - If Nix is installed, running a sandbox automatically triggers a local rebuild and load of the OCI image.
-   - If Nix is absent, `mcp-box` automatically detects this and falls back to pulling pre-built, identical, and secure OCI images directly from the GitHub Container Registry (`ghcr.io/lowcache`), making Nix entirely optional for the end-user.
+   - If Nix is installed, running a sandbox automatically triggers a local rebuild and load of the OCI image for the CLI version.
+   - If Nix is absent (or the local build fails), `mcp-box` automatically falls back to pulling the pre-built, multi-arch OCI image matching its CLI version directly from the GitHub Container Registry (`ghcr.io/lowcache`), making Nix entirely optional for the end-user.
+   - `mcp-box pull <server>` and `mcp-box update <server>` refresh the image explicitly.
 
 ---
 
@@ -93,6 +95,8 @@ container escape.
 
 - `mcp-box run <server>` — launch a sandboxed MCP server
 - `mcp-box build <server>` — rebuild or refresh an OCI image
+- `mcp-box pull <server>` — force-pull this CLI version's image from GHCR
+- `mcp-box update <server>` — rebuild (if Nix is present) or pull this version's image
 - `mcp-box config <server>` — print paste-ready client config
 - `mcp-box list` — list pre-configured MCP servers
 - `mcp-box version` — print the mcp-box version
@@ -253,11 +257,14 @@ You can launch any server interactively to test its behavior and tools:
 ```bash
 ./mcp-box run sqlite --workspace /tmp/sandbox-db -- --db /workspace/test.db
 ```
+Run options: `--workspace <path>`, `--network <none|bridge>` (default `none`; `fetch` defaults to `bridge`), `--env KEY=VALUE`, `--entrypoint <cmd>`, `--pids-limit <n>` (default 256), `--memory <size>` (default 1g), `--cpus <n>` (default 2).
 
 ### 3. Build/Force-Update an OCI Image
-If you want to manually rebuild or force-update a Nix-built image:
+Rebuild locally with Nix, or explicitly refresh the published image:
 ```bash
 ./mcp-box build sqlite
+./mcp-box pull sqlite
+./mcp-box update sqlite
 ```
 
 ### 4. Integration with AI Clients

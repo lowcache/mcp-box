@@ -41,11 +41,16 @@ expect_id() {
   local end=$((SECONDS + 60))
   while [ "$SECONDS" -lt "$end" ]; do
     local remain=$((end - SECONDS))
-    if IFS= read -t "$remain" -r line <&"$fd"; then
+    local rc=0
+    IFS= read -t "$remain" -r line <&"$fd" || rc=$?
+    if [ "$rc" -eq 0 ]; then
       if printf '%s' "$line" | jq -e --argjson id "$want" 'select(.id == $id)' >/dev/null 2>&1; then
         printf -v "$outvar" '%s' "$line"
         return 0
       fi
+    elif [ "$rc" -le 128 ]; then
+      # EOF or read error: the session closed; stop instead of spinning.
+      return 1
     fi
   done
   return 1
@@ -160,6 +165,25 @@ for s in "${servers[@]}"; do
     if [ -n "$REASON" ]; then
       echo "FAIL $s: $REASON"
       tail -n 20 "$ws/stderr.log" 2>/dev/null || true
+      FAILED=1
+      continue
+    fi
+  fi
+
+  if [ "$s" = "shell" ]; then
+    if ./mcp-box run shell --entrypoint bash -- -c 'touch /etc/naughty' >/dev/null 2>&1; then
+      echo "FAIL $s: write to /etc succeeded"
+      FAILED=1
+      continue
+    fi
+    if ./mcp-box run shell --entrypoint bash -- -c 'curl -sS -m 5 https://example.com' >/dev/null 2>&1; then
+      echo "FAIL $s: network egress succeeded under --network none"
+      FAILED=1
+      continue
+    fi
+    uid="$(./mcp-box run shell --entrypoint bash -- -c 'id -u' 2>/dev/null)"
+    if [ "$uid" != "$(id -u)" ]; then
+      echo "FAIL $s: container uid '$uid' != host uid '$(id -u)'"
       FAILED=1
       continue
     fi

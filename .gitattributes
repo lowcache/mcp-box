@@ -1,6 +1,5 @@
 # Generated / lock files are not authored source.
 flake.lock linguist-generated
-src/sqlite/package.json linguist-generated
 
 # Treat any stray prebuilt binary as binary, not source.
 mcp-box binary
