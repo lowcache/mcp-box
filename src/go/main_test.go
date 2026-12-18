@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -316,6 +317,21 @@ func TestParseRunArgs(t *testing.T) {
 	}
 }
 
+func TestParseRunArgsEnvFile(t *testing.T) {
+	cfg, err := parseRunArgs("sqlite", []string{"--env-file", "/tmp/a.env", "--env-file", "/tmp/b.env"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.envFiles, []string{"/tmp/a.env", "/tmp/b.env"}) {
+		t.Errorf("envFiles = %v, want [/tmp/a.env /tmp/b.env]", cfg.envFiles)
+	}
+	for _, args := range [][]string{{"--env-file"}, {"--env-file", ""}} {
+		if _, err := parseRunArgs("sqlite", args); err == nil {
+			t.Errorf("parseRunArgs(%v) expected error", args)
+		}
+	}
+}
+
 func TestImageNaming(t *testing.T) {
 	old := version
 	t.Cleanup(func() { version = old })
@@ -377,7 +393,7 @@ func TestDockerRunArgs(t *testing.T) {
 		t.Fatalf("unexpected parse error: %v", err)
 	}
 
-	args := dockerRunArgs(cfg, "mcp-box-shell:latest", "type=bind,source=/tmp/ws,target=/workspace")
+	args := dockerRunArgs("shell", cfg, "mcp-box-shell:latest", "type=bind,source=/tmp/ws,target=/workspace")
 	joined := strings.Join(args, " ")
 
 	required := []string{
@@ -393,6 +409,9 @@ func TestDockerRunArgs(t *testing.T) {
 		"--pids-limit " + defaultPidsLimit,
 		"--memory " + defaultMemory,
 		"--cpus " + defaultCPUs,
+		"--label mcp-box.managed=true",
+		"--label mcp-box.server=shell",
+		"--label mcp-box.version=" + version,
 		"--mount type=bind,source=/tmp/ws,target=/workspace",
 		"-e FOO=1",
 		"--entrypoint bash",
@@ -429,10 +448,12 @@ func TestDockerRunArgs(t *testing.T) {
 }
 
 func TestBuildClientConfig(t *testing.T) {
-	cfg, err := buildClientConfig("sqlite", "/usr/local/bin/mcp-box")
+	opts := configOptions{workspace: placeholderWorkspace, client: "claude"}
+	cfgAny, err := buildClientConfig("sqlite", "/usr/local/bin/mcp-box", opts)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	cfg := cfgAny.(clientConfig)
 	srv, ok := cfg.McpServers["mcp-box-sqlite"]
 	if !ok {
 		t.Fatalf("missing mcp-box-sqlite key: %+v", cfg)
@@ -442,23 +463,39 @@ func TestBuildClientConfig(t *testing.T) {
 	}
 	wantArgs := []string{
 		"run", "sqlite",
-		"--workspace", "/absolute/path/to/your/workspace",
+		"--workspace", placeholderWorkspace,
 		"--", "--db", "/workspace/db.sqlite",
 	}
 	if !reflect.DeepEqual(srv.Args, wantArgs) {
 		t.Errorf("args = %v, want %v", srv.Args, wantArgs)
 	}
 
-	fsCfg, err := buildClientConfig("filesystem", "/bin/mcp-box")
+	fsAny, err := buildClientConfig("filesystem", "/bin/mcp-box", configOptions{workspace: "/srv/data", client: "cursor"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	fsArgs := fsCfg.McpServers["mcp-box-filesystem"].Args
+	fsArgs := fsAny.(clientConfig).McpServers["mcp-box-filesystem"].Args
 	if got := fsArgs[len(fsArgs)-2:]; !reflect.DeepEqual(got, []string{"--", "/workspace"}) {
 		t.Errorf("filesystem trailing args = %v, want [-- /workspace]", got)
 	}
+	if fsArgs[3] != "/srv/data" {
+		t.Errorf("workspace arg = %q, want /srv/data", fsArgs[3])
+	}
 
-	if _, err := buildClientConfig("nope", "/bin/mcp-box"); err == nil {
+	vsAny, err := buildClientConfig("shell", "/bin/mcp-box", configOptions{workspace: "/srv/data", client: "vscode"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	vs := vsAny.(vscodeConfig)
+	vsServer, ok := vs.Servers["mcp-box-shell"]
+	if !ok {
+		t.Fatalf("missing vscode server entry: %+v", vs)
+	}
+	if vsServer.Type != "stdio" || vsServer.Command != "/bin/mcp-box" {
+		t.Errorf("unexpected vscode server config: %+v", vsServer)
+	}
+
+	if _, err := buildClientConfig("nope", "/bin/mcp-box", opts); err == nil {
 		t.Error("expected error for unknown server")
 	}
 
@@ -476,4 +513,142 @@ func TestBuildClientConfig(t *testing.T) {
 	if _, ok := round["mcpServers"]["mcp-box-sqlite"]; !ok {
 		t.Fatalf("expected key mcpServers.mcp-box-sqlite in %s", out)
 	}
+}
+
+func TestParseConfigArgs(t *testing.T) {
+	opts, err := parseConfigArgs(nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.workspace != placeholderWorkspace || opts.client != "claude" {
+		t.Errorf("defaults = %+v", opts)
+	}
+	opts, err = parseConfigArgs([]string{"--workspace", "/tmp/ws", "--client", "vscode"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.workspace != "/tmp/ws" || opts.client != "vscode" {
+		t.Errorf("parsed = %+v", opts)
+	}
+	for _, args := range [][]string{
+		{"--client", "emacs"},
+		{"--workspace"},
+		{"--client"},
+		{"--workspace", ""},
+		{"--bogus"},
+	} {
+		if _, err := parseConfigArgs(args); err == nil {
+			t.Errorf("parseConfigArgs(%v) expected error", args)
+		}
+	}
+}
+
+func TestReadEnvFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "env")
+	content := "# comment\n\nFOO=1\nBAR=a=b\n  BAZ=hello world  \n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readEnvFile(path)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"FOO=1", "BAR=a=b", "BAZ=hello world"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("readEnvFile = %v, want %v", got, want)
+	}
+
+	bad := filepath.Join(t.TempDir(), "bad.env")
+	if err := os.WriteFile(bad, []byte("FOO\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readEnvFile(bad); err == nil {
+		t.Error("expected error for malformed env line")
+	}
+	if _, err := readEnvFile(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Error("expected error for missing env file")
+	}
+}
+
+func TestStaleLocalImages(t *testing.T) {
+	images := []string{
+		"mcp-box-sqlite:1.0.1",
+		"mcp-box-sqlite:1.1.0",
+		"mcp-box-shell:latest",
+		"ghcr.io/lowcache/mcp-box-fetch:1.0.1",
+		"ghcr.io/lowcache/mcp-box-fetch:1.1.0",
+		"alpine:latest",
+		"mcp-box-filesystem:<none>",
+		"mcp-box-empty",
+	}
+	got := staleLocalImages(images, "1.1.0")
+	want := []string{
+		"ghcr.io/lowcache/mcp-box-fetch:1.0.1",
+		"mcp-box-shell:latest",
+		"mcp-box-sqlite:1.0.1",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("staleLocalImages = %v, want %v", got, want)
+	}
+}
+
+func TestIsValidContainerRef(t *testing.T) {
+	for _, ok := range []string{"abc123", "my_container-1.0"} {
+		if !isValidContainerRef(ok) {
+			t.Errorf("isValidContainerRef(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{"", "-flag", "--rm", "a b", "a;b", "../x", "x/y"} {
+		if isValidContainerRef(bad) {
+			t.Errorf("isValidContainerRef(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestCosignVerifyArgs(t *testing.T) {
+	args := cosignVerifyArgs("sqlite")
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"verify",
+		"--certificate-identity-regexp",
+		"publish-images\\.yml",
+		"--certificate-oidc-issuer https://token.actions.githubusercontent.com",
+		"ghcr.io/lowcache/mcp-box-sqlite:",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("cosignVerifyArgs missing %q in %s", want, joined)
+		}
+	}
+}
+
+func FuzzParseRunArgs(f *testing.F) {
+	seeds := [][]string{
+		{},
+		{"--network", "none", "--", "--db", "/workspace/db.sqlite"},
+		{"-w", "/tmp/ws", "-e", "KEY=VALUE", "--memory", "512m"},
+		{"--pids-limit", "64", "--cpus", "1.5", "--env-file", "/tmp/env"},
+		{"--network", "host"},
+		{"--"},
+	}
+	for _, s := range seeds {
+		f.Add(strings.Join(s, "\x00"))
+	}
+	f.Fuzz(func(t *testing.T, joined string) {
+		var args []string
+		if joined != "" {
+			args = strings.Split(joined, "\x00")
+		}
+		cfg, err := parseRunArgs("sqlite", args)
+		if err != nil {
+			return
+		}
+		if !isValidNetwork(cfg.network) {
+			t.Fatalf("invalid network returned: %q", cfg.network)
+		}
+		for _, env := range cfg.envs {
+			if !isValidEnv(env) {
+				t.Fatalf("invalid env returned: %q", env)
+			}
+		}
+	})
 }

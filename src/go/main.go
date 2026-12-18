@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -37,8 +38,14 @@ Commands:
   run <server> [options] -- [arg] Run the sandboxed MCP server with strict isolation.
   pull <server>                   Force-pull this CLI version's image from GHCR.
   update <server>                 Rebuild (if Nix is present) or pull this version's image.
+  verify <server>                 Verify the published image signature with cosign.
   list                            List pre-configured MCP servers.
-  config <server>                 Generate a Claude Desktop/Claude Code configuration JSON.
+  config <server> [options]       Generate a client configuration JSON.
+  doctor                          Check Docker, Nix, cosign, and local images.
+  ps [--all]                      List running mcp-box containers.
+  inspect <container>             Inspect a running mcp-box container.
+  logs <container> [--tail N]     Show logs from a running mcp-box container.
+  prune [--force]                 Remove local images for other mcp-box versions.
   version                         Print the mcp-box version.
   help                            Show this help menu.
 
@@ -46,10 +53,15 @@ Run Options:
   -w, --workspace <path>          Host directory to mount at /workspace (Default: none)
   -n, --network <none|bridge>     Network access mode (Default: none, except fetch defaults to bridge)
   -e, --env KEY=VALUE             Pass custom environment variable (Can be used multiple times)
+      --env-file <path>           Read KEY=VALUE environment variables from a file
       --entrypoint <cmd>          Override the server command (debugging; args after -- go to <cmd>)
       --pids-limit <n>            Max processes/threads in the sandbox (Default: 256)
       --memory <size>             Container memory limit, e.g. 512m or 2g (Default: 1g)
       --cpus <n>                  CPU limit, e.g. 1.5 (Default: 2)
+
+Config Options:
+      --workspace <path>          Workspace path inserted into the generated config
+      --client <claude|cursor|vscode>  Client config format (Default: claude)
 
 Example:
   %s run sqlite --workspace /tmp/test-db -- --db /workspace/test.db
@@ -238,6 +250,7 @@ type runConfig struct {
 	workspace  string
 	network    string
 	envs       []string
+	envFiles   []string
 	entrypoint string
 	pidsLimit  string
 	memory     string
@@ -334,6 +347,15 @@ func parseRunArgs(server string, runArgs []string) (runConfig, error) {
 			}
 			cfg.envs = append(cfg.envs, runArgs[i+1])
 			i++
+		case "--env-file":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: env-file requires an argument")
+			}
+			if strings.TrimSpace(runArgs[i+1]) == "" {
+				return runConfig{}, fmt.Errorf("error: env-file path must not be empty")
+			}
+			cfg.envFiles = append(cfg.envFiles, runArgs[i+1])
+			i++
 		case "--entrypoint":
 			if i+1 >= len(runArgs) {
 				return runConfig{}, fmt.Errorf("error: entrypoint requires an argument")
@@ -381,7 +403,28 @@ func parseRunArgs(server string, runArgs []string) (runConfig, error) {
 	return cfg, nil
 }
 
-func dockerRunArgs(cfg runConfig, imageName, workspaceMount string) []string {
+// readEnvFile parses a dotenv-style file (KEY=VALUE lines, blank lines and
+// # comments ignored) into validated KEY=VALUE entries.
+func readEnvFile(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read env file %s: %w", path, err)
+	}
+	var envs []string
+	for i, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if !isValidEnv(line) {
+			return nil, fmt.Errorf("env file %s line %d: expected KEY=VALUE", path, i+1)
+		}
+		envs = append(envs, line)
+	}
+	return envs, nil
+}
+
+func dockerRunArgs(server string, cfg runConfig, imageName, workspaceMount string) []string {
 	args := []string{
 		"run", "--rm", "-i",
 		"--init",
@@ -396,6 +439,9 @@ func dockerRunArgs(cfg runConfig, imageName, workspaceMount string) []string {
 		"--pids-limit", cfg.pidsLimit,
 		"--memory", cfg.memory,
 		"--cpus", cfg.cpus,
+		"--label", "mcp-box.managed=true",
+		"--label", "mcp-box.server=" + server,
+		"--label", "mcp-box.version=" + version,
 	}
 
 	if workspaceMount != "" {
@@ -426,6 +472,13 @@ func cmdRun(server string, runArgs []string) error {
 	if err != nil {
 		return err
 	}
+	for _, path := range cfg.envFiles {
+		envs, err := readEnvFile(path)
+		if err != nil {
+			return err
+		}
+		cfg.envs = append(cfg.envs, envs...)
+	}
 
 	if err := checkDocker(); err != nil {
 		return err
@@ -450,7 +503,7 @@ func cmdRun(server string, runArgs []string) error {
 		workspaceMount = fmt.Sprintf("type=bind,source=%s,target=/workspace", absPath)
 	}
 
-	dockerArgs := dockerRunArgs(cfg, localImageName(server), workspaceMount)
+	dockerArgs := dockerRunArgs(server, cfg, localImageName(server), workspaceMount)
 
 	// Execute Docker sandbox and directly forward all standard input/output streams
 	cmd := exec.Command("docker", dockerArgs...)
@@ -486,7 +539,201 @@ func cmdList() {
 	fmt.Println("  - sqlite      (Python FastMCP, SQLite DB tool execution)")
 	fmt.Println("  - shell       (Python FastMCP, sandboxed secure terminal command environment)")
 	fmt.Println("  - filesystem  (NodeJS Official, scoped file/directory management)")
-	fmt.Println("  - fetch       (NodeJS Official, isolated safe web crawler/fetcher)")
+	fmt.Println("  - fetch       (Python Official + SSRF guard, isolated safe web fetcher)")
+}
+
+func cmdDoctor() error {
+	fmt.Println("mcp-box doctor")
+	dockerOK := checkDocker() == nil
+	if dockerOK {
+		versionOut, err := exec.Command("docker", "version", "--format", "{{.Server.Version}}").Output()
+		if err == nil && strings.TrimSpace(string(versionOut)) != "" {
+			fmt.Printf("  docker: ok (%s)\n", strings.TrimSpace(string(versionOut)))
+		} else {
+			fmt.Println("  docker: ok")
+		}
+	} else {
+		fmt.Println("  docker: unavailable")
+	}
+	if _, err := exec.LookPath("nix"); err == nil {
+		fmt.Println("  nix: present (local image builds enabled)")
+	} else {
+		fmt.Println("  nix: not found (GHCR pull fallback)")
+	}
+	if _, err := exec.LookPath("cosign"); err == nil {
+		fmt.Println("  cosign: present (image verification available)")
+	} else {
+		fmt.Println("  cosign: not found (optional; needed for 'mcp-box verify')")
+	}
+	for _, s := range supportedServers {
+		name := localImageName(s)
+		if dockerOK && imageExists(name) {
+			fmt.Printf("  image %s: present (%s)\n", s, name)
+		} else {
+			fmt.Printf("  image %s: missing (%s)\n", s, name)
+		}
+	}
+	fmt.Printf("  cli: mcp-box %s\n", version)
+	if !dockerOK {
+		return fmt.Errorf("Docker daemon is not accessible")
+	}
+	return nil
+}
+
+func cmdPs(all bool) error {
+	if err := checkDocker(); err != nil {
+		return err
+	}
+	args := []string{"ps"}
+	if all {
+		args = append(args, "-a")
+	}
+	args = append(args,
+		"--filter", "label=mcp-box.managed=true",
+		"--format", `table {{.ID}}\t{{.Label "mcp-box.server"}}\t{{.Image}}\t{{.Status}}\t{{.Names}}`,
+	)
+	cmd := exec.Command("docker", args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func isValidContainerRef(ref string) bool {
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return false
+	}
+	for _, r := range ref {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func cmdInspect(container string) error {
+	if !isValidContainerRef(container) {
+		return fmt.Errorf("invalid container id/name: %q", container)
+	}
+	if err := checkDocker(); err != nil {
+		return err
+	}
+	cmd := exec.Command("docker", "inspect", "--type", "container", container)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func cmdLogs(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("logs requires a container id/name")
+	}
+	container := args[0]
+	if !isValidContainerRef(container) {
+		return fmt.Errorf("invalid container id/name: %q", container)
+	}
+	dockerArgs := []string{"logs"}
+	for i := 1; i < len(args); i++ {
+		if args[i] == "--tail" && i+1 < len(args) && isValidPidsLimit(args[i+1]) {
+			dockerArgs = append(dockerArgs, "--tail", args[i+1])
+			i++
+			continue
+		}
+		return fmt.Errorf("logs: unknown or invalid argument %q", args[i])
+	}
+	dockerArgs = append(dockerArgs, container)
+	if err := checkDocker(); err != nil {
+		return err
+	}
+	cmd := exec.Command("docker", dockerArgs...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func staleLocalImages(images []string, currentTag string) []string {
+	var stale []string
+	for _, ref := range images {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			continue
+		}
+		managed := strings.HasPrefix(ref, "mcp-box-") || strings.HasPrefix(ref, "ghcr.io/lowcache/mcp-box-")
+		if !managed {
+			continue
+		}
+		idx := strings.LastIndex(ref, ":")
+		if idx <= 0 {
+			continue
+		}
+		tag := ref[idx+1:]
+		if tag == "" || tag == "<none>" || tag == currentTag {
+			continue
+		}
+		stale = append(stale, ref)
+	}
+	sort.Strings(stale)
+	return stale
+}
+
+func cmdPrune(force bool) error {
+	if err := checkDocker(); err != nil {
+		return err
+	}
+	out, err := exec.Command("docker", "images", "--format", "{{.Repository}}:{{.Tag}}").Output()
+	if err != nil {
+		return fmt.Errorf("failed to list local images: %w", err)
+	}
+	stale := staleLocalImages(strings.Split(string(out), "\n"), imageTag())
+	if len(stale) == 0 {
+		fmt.Println("No stale local mcp-box images.")
+		return nil
+	}
+	if !force {
+		fmt.Println("Would remove these stale local images:")
+		for _, ref := range stale {
+			fmt.Println("  " + ref)
+		}
+		fmt.Println("Run 'mcp-box prune --force' to remove them.")
+		return nil
+	}
+	for _, ref := range stale {
+		fmt.Println("Removing " + ref)
+		cmd := exec.Command("docker", "rmi", ref)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("failed to remove %s: %w", ref, err)
+		}
+	}
+	return nil
+}
+
+func cosignVerifyArgs(server string) []string {
+	identity := `^https://github\.com/lowcache/mcp-box/\.github/workflows/publish-images\.yml@refs/tags/v.*$`
+	return []string{
+		"verify",
+		"--certificate-identity-regexp", identity,
+		"--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+		registryImageName(server),
+	}
+}
+
+func cmdVerify(server string) error {
+	if !isSupportedServer(server) {
+		return fmt.Errorf("unknown MCP server: '%s'. Available: %s", server, strings.Join(supportedServers, ", "))
+	}
+	if _, err := exec.LookPath("cosign"); err != nil {
+		return fmt.Errorf("cosign not found in PATH; install cosign to verify image signatures")
+	}
+	cmd := exec.Command("cosign", cosignVerifyArgs(server)...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("image signature verification failed for %s: %w", registryImageName(server), err)
+	}
+	fmt.Printf("Verified image signature: %s\n", registryImageName(server))
+	return nil
 }
 
 type mcpServerConfig struct {
@@ -498,38 +745,113 @@ type clientConfig struct {
 	McpServers map[string]mcpServerConfig `json:"mcpServers"`
 }
 
-func buildClientConfig(server, executablePath string) (clientConfig, error) {
-	if !isSupportedServer(server) {
-		return clientConfig{}, fmt.Errorf("unknown MCP server: '%s'", server)
+type vscodeServerConfig struct {
+	Type    string   `json:"type"`
+	Command string   `json:"command"`
+	Args    []string `json:"args"`
+}
+
+type vscodeConfig struct {
+	Servers map[string]vscodeServerConfig `json:"servers"`
+}
+
+const placeholderWorkspace = "/absolute/path/to/your/workspace"
+
+type configOptions struct {
+	workspace string
+	client    string
+}
+
+func parseConfigArgs(args []string) (configOptions, error) {
+	opts := configOptions{workspace: placeholderWorkspace, client: "claude"}
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--workspace":
+			if i+1 >= len(args) {
+				return configOptions{}, fmt.Errorf("config: --workspace requires an argument")
+			}
+			if strings.TrimSpace(args[i+1]) == "" {
+				return configOptions{}, fmt.Errorf("config: workspace path must not be empty")
+			}
+			opts.workspace = args[i+1]
+			i++
+		case "--client":
+			if i+1 >= len(args) {
+				return configOptions{}, fmt.Errorf("config: --client requires an argument")
+			}
+			opts.client = args[i+1]
+			switch opts.client {
+			case "claude", "cursor", "vscode":
+			default:
+				return configOptions{}, fmt.Errorf("config: client must be one of: claude, cursor, vscode (got %q)", opts.client)
+			}
+			i++
+		default:
+			return configOptions{}, fmt.Errorf("config: unknown option %q", args[i])
+		}
 	}
+	return opts, nil
+}
 
-	workspaceSuggestion := "/absolute/path/to/your/workspace"
-	args := []string{"run", server, "--workspace", workspaceSuggestion}
-
-	// Extra suggestions based on server types
+func buildServerArgs(server, workspace string) ([]string, error) {
+	if !isSupportedServer(server) {
+		return nil, fmt.Errorf("unknown MCP server: '%s'", server)
+	}
+	args := []string{"run", server, "--workspace", workspace}
 	if server == "sqlite" {
 		args = append(args, "--", "--db", "/workspace/db.sqlite")
 	} else if server == "filesystem" {
 		args = append(args, "--", "/workspace")
 	}
-
-	return clientConfig{
-		McpServers: map[string]mcpServerConfig{
-			"mcp-box-" + server: {
-				Command: executablePath,
-				Args:    args,
-			},
-		},
-	}, nil
+	return args, nil
 }
 
-func cmdConfig(server string) error {
+func buildClientConfig(server, executablePath string, opts configOptions) (any, error) {
+	args, err := buildServerArgs(server, opts.workspace)
+	if err != nil {
+		return nil, err
+	}
+	if opts.client == "" {
+		opts.client = "claude"
+	}
+	name := "mcp-box-" + server
+	switch opts.client {
+	case "claude", "cursor":
+		return clientConfig{
+			McpServers: map[string]mcpServerConfig{
+				name: {Command: executablePath, Args: args},
+			},
+		}, nil
+	case "vscode":
+		return vscodeConfig{
+			Servers: map[string]vscodeServerConfig{
+				name: {Type: "stdio", Command: executablePath, Args: args},
+			},
+		}, nil
+	default:
+		return nil, fmt.Errorf("config: client must be one of: claude, cursor, vscode (got %q)", opts.client)
+	}
+}
+
+func cmdConfig(server string, args []string) error {
+	opts, err := parseConfigArgs(args)
+	if err != nil {
+		return err
+	}
+	if opts.workspace != placeholderWorkspace && !filepath.IsAbs(opts.workspace) {
+		abs, err := filepath.Abs(opts.workspace)
+		if err != nil {
+			return fmt.Errorf("failed to resolve workspace path: %w", err)
+		}
+		opts.workspace = abs
+	}
+
 	executablePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to get absolute executable path: %w", err)
 	}
 
-	cfg, err := buildClientConfig(server, executablePath)
+	cfg, err := buildClientConfig(server, executablePath, opts)
 	if err != nil {
 		return err
 	}
@@ -539,9 +861,13 @@ func cmdConfig(server string) error {
 		return fmt.Errorf("failed to marshal JSON: %w", err)
 	}
 
-	fmt.Println("Add the following snippet to your 'claude_desktop_config.json' or equivalent AI client configuration:")
-	fmt.Println()
-	fmt.Println(string(out))
+	target := "'claude_desktop_config.json' or '.mcp.json'"
+	if opts.client == "cursor" {
+		target = "'.cursor/mcp.json'"
+	} else if opts.client == "vscode" {
+		target = "'.vscode/mcp.json'"
+	}
+	fmt.Printf("Add the following snippet to %s:\n\n%s\n", target, out)
 	return nil
 }
 
@@ -594,6 +920,60 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
+	case "verify":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "Error: Please specify which MCP server to verify.")
+			os.Exit(1)
+		}
+		if err := cmdVerify(os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "doctor":
+		if err := cmdDoctor(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "ps":
+		all := false
+		if len(os.Args) > 3 || (len(os.Args) == 3 && os.Args[2] != "--all") {
+			fmt.Fprintln(os.Stderr, "Error: usage: mcp-box ps [--all]")
+			os.Exit(1)
+		}
+		if len(os.Args) == 3 {
+			all = true
+		}
+		if err := cmdPs(all); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "inspect":
+		if len(os.Args) != 3 {
+			fmt.Fprintln(os.Stderr, "Error: usage: mcp-box inspect <container>")
+			os.Exit(1)
+		}
+		if err := cmdInspect(os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "logs":
+		if err := cmdLogs(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "prune":
+		force := false
+		if len(os.Args) > 3 || (len(os.Args) == 3 && os.Args[2] != "--force") {
+			fmt.Fprintln(os.Stderr, "Error: usage: mcp-box prune [--force]")
+			os.Exit(1)
+		}
+		if len(os.Args) == 3 {
+			force = true
+		}
+		if err := cmdPrune(force); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
 	case "list":
 		cmdList()
 	case "config":
@@ -601,11 +981,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "Error: Please specify which MCP server to configure.")
 			os.Exit(1)
 		}
-		if len(os.Args) > 3 {
-			fmt.Fprintln(os.Stderr, "Error: config takes no extra arguments.")
-			os.Exit(1)
-		}
-		if err := cmdConfig(os.Args[2]); err != nil {
+		if err := cmdConfig(os.Args[2], os.Args[3:]); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

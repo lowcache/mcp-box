@@ -39,6 +39,17 @@
           '';
         };
 
+        # SSRF guard entrypoint for the fetch server
+        fetch-guard-pkg = pkgs.stdenv.mkDerivation {
+          name = "mcp-server-fetch-guard-pkg";
+          src = ./src/fetch;
+          dontBuild = true;
+          installPhase = ''
+            mkdir -p $out/app
+            cp entrypoint.py guard_proxy.py $out/app/
+          '';
+        };
+
         # Define OCI Streamed Layered Images
         images = {
           sqlite = pkgs.dockerTools.streamLayeredImage {
@@ -151,17 +162,20 @@
             tag = "latest";
             contents = [
               pkgs.mcp-server-fetch
+              pkgs.python3
               pkgs.bash
               pkgs.coreutils
               pkgs.curl
               pkgs.cacert
+              fetch-guard-pkg
             ];
             config = {
-              Entrypoint = [ "mcp-server-fetch" ];
+              Entrypoint = [ "python3" "/app/entrypoint.py" ];
               Env = [
                 "PATH=${
                   pkgs.lib.makeBinPath [
                     pkgs.mcp-server-fetch
+                    pkgs.python3
                     pkgs.bash
                     pkgs.coreutils
                     pkgs.curl

@@ -6,7 +6,8 @@ name: Publish Images
 #
 # Runs automatically on a release tag, and can be triggered manually
 # (workflow_dispatch) to (re)publish a given version — e.g. to backfill images for
-# an already-cut release.
+# an already-cut release. Published manifest lists are signed keylessly with
+# cosign; verify with `mcp-box verify <server>` or cosign directly.
 #
 # NOTE: GHCR packages may be created PRIVATE on first push. If so, set each
 # mcp-box-<server> package to Public once via the web UI:
@@ -23,13 +24,14 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to publish (without leading v, e.g. 1.0.1)'
+        description: 'Version to publish (without leading v, e.g. 1.1.0)'
         required: true
-        default: '1.0.1'
+        default: '1.1.0'
 
 permissions:
   contents: read
   packages: write
+  id-token: write
 
 concurrency:
   group: publish-images-${{ github.ref }}
@@ -46,10 +48,12 @@ jobs:
       owner: ${{ steps.ver.outputs.owner }}
     steps:
       - id: ver
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            version="${{ github.event.inputs.version }}"
+            version="${INPUT_VERSION}"
           else
             version="${GITHUB_REF_NAME#v}"
           fi
@@ -73,13 +77,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544 # main
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -111,8 +115,13 @@ jobs:
     needs: [prep, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        with:
+          cosign-release: 'v2.6.6'
+
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -135,4 +144,17 @@ jobs:
               "${repo}:${VERSION}-arm64"
             docker buildx imagetools inspect "${repo}:latest"
             echo "::endgroup::"
+          done
+
+      - name: Sign published images (keyless)
+        env:
+          VERSION: ${{ needs.prep.outputs.version }}
+          OWNER: ${{ needs.prep.outputs.owner }}
+        run: |
+          set -euo pipefail
+          for server in $SERVERS; do
+            repo="ghcr.io/${OWNER}/mcp-box-${server}"
+            digest="$(docker buildx imagetools inspect "${repo}:${VERSION}" --format '{{.Manifest.Digest}}')"
+            echo "Signing ${repo}@${digest}"
+            cosign sign --yes "${repo}@${digest}"
           done

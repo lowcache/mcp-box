@@ -1,4 +1,5 @@
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -9,6 +10,7 @@ mcp = FastMCP("shell-sandbox")
 
 COMMAND_TIMEOUT_SECONDS = 60
 MAX_OUTPUT_BYTES = 1024 * 1024
+BASH = shutil.which("bash") or "/bin/bash"
 
 
 def _kill_process_group(proc):
@@ -43,7 +45,7 @@ def run_command(command: str) -> str:
             # keep communicate() blocked after bash exits. start_new_session puts
             # the command in its own process group for group-wide cleanup.
             proc = subprocess.Popen(
-                ["/bin/bash", "-c", command],
+                [BASH, "-c", command],
                 stdin=subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,

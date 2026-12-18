@@ -76,16 +76,19 @@ container escape.
    - **Per-Profile Network Policy**:
       - Most sandboxes default to `--network none`.
       - Networked profiles are explicit and opt-in, so a server only gets egress when its job genuinely requires it; only `none` and `bridge` are accepted.
-      - The `fetch` profile is the exception by design: it uses a controlled network mode for web access, while still keeping the container boundary intact.
+      - The `fetch` profile is the exception by design: it uses `bridge` networking, but launches the fetch server through an in-container SSRF guard that rejects private, loopback, link-local, reserved, and cloud-metadata destinations and allows only TCP 80/443.
    - **Scoped Workspaces**: Only specifically mounted host directories (`--workspace`) are visible to the server at `/workspace`.
 2. **Correct File Ownership**:
    - Containers run mapped to your host UID/GID (`-u $(id -u):$(id -g)`), ensuring that files written to mounted workspaces are owned by you (not `root`) and don't trigger host-side permission errors.
 3. **Painless Integration**:
-   - Built-in configuration generator (`mcp-box config <server>`) prints out paste-ready JSON snippets to plug directly into `claude_desktop_config.json` or OpenClaw configurations.
+   - Built-in configuration generator (`mcp-box config <server>`) emits paste-ready configs for Claude Desktop/Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), and VS Code (`.vscode/mcp.json`), with optional `--workspace <path>`.
 4. **Zero-Dependency Nix Autonomy**:
    - If Nix is installed, running a sandbox automatically triggers a local rebuild and load of the OCI image for the CLI version.
    - If Nix is absent (or the local build fails), `mcp-box` automatically falls back to pulling the pre-built, multi-arch OCI image matching its CLI version directly from the GitHub Container Registry (`ghcr.io/lowcache`), making Nix entirely optional for the end-user.
    - `mcp-box pull <server>` and `mcp-box update <server>` refresh the image explicitly.
+5. **Operations and Verification**:
+   - `mcp-box doctor`, `ps`, `inspect`, `logs`, and `prune` cover local diagnostics, live sandbox inspection, and stale-image cleanup.
+   - Published images are signed keylessly with cosign; `mcp-box verify <server>` checks the signature. Release checksums are signed and binaries carry build-provenance attestations and SPDX SBOMs.
 
 ---
 
@@ -97,7 +100,13 @@ container escape.
 - `mcp-box build <server>` — rebuild or refresh an OCI image
 - `mcp-box pull <server>` — force-pull this CLI version's image from GHCR
 - `mcp-box update <server>` — rebuild (if Nix is present) or pull this version's image
+- `mcp-box verify <server>` — verify the published image signature with cosign
 - `mcp-box config <server>` — print paste-ready client config
+- `mcp-box doctor` — check Docker, Nix, cosign, and local images
+- `mcp-box ps [--all]` — list running (or all) mcp-box containers
+- `mcp-box inspect <container>` — inspect a running mcp-box container
+- `mcp-box logs <container> [--tail N]` — show logs from a running mcp-box container
+- `mcp-box prune [--force]` — show (or remove) local images for other versions
 - `mcp-box list` — list pre-configured MCP servers
 - `mcp-box version` — print the mcp-box version
 - `mcp-box help` — show the help menu
@@ -128,20 +137,25 @@ mcp-box config sqlite
 | **`sqlite`** | Python | `sqlite3` CLI, `fastmcp` SDK | `none` | High-performance, isolated database querying. |
 | **`shell`** | Python | `bash`, `ripgrep`, `fd`, `git`, `curl`, `jq`, `sqlite`, `tar` | `none` | Safe, sandboxed script running and file operations. |
 | **`filesystem`** | Node.js | `ripgrep`, `fd`, `git` | `none` | Scoped filesystem read/write and code searching. |
-| **`fetch`** | Node.js | `curl` | `bridge` | Safe, isolated web fetching and scraping. |
+| **`fetch`** | Python | `curl`, in-container SSRF egress guard | `bridge` | Safe, isolated web fetching and scraping. |
 
 ---
 
-## Policy, Compose, and Auditability
+## Operations, Verification, and Roadmap
 
-`mcp-box` is not just a runner — it is a trust layer for MCP execution.
+Delivered:
+- **`ps` / `inspect` / `logs`** for live sandbox inspection (containers are labeled `mcp-box.managed=true`)
+- **`doctor`** for Docker/Nix/cosign/local-image diagnostics
+- **`prune`** with dry-run default and `--force` to remove old local image tags
+- **Signed releases and images**: keyless cosign signatures, SBOMs, build provenance, and `mcp-box verify <server>`
+- **Fetch SSRF guard** for the default networked profile
 
-Planned core platform features:
+Planned:
 - **Policy profiles** for common trust levels: `readonly`, `dev`, `trusted`, `internet-off`, `internet-on`
 - **Compose-style specs** for multi-server setups
 - **Append-only audit logs** for sandbox lifecycle and denied actions
-- **`ps` / `inspect` / `logs`** so every sandbox can be checked after launch
 - **Pinned image digests** for reproducible, reviewable execution
+- **Secrets injection** without exposing values in Docker environment metadata
 
 ---
 
@@ -257,7 +271,7 @@ You can launch any server interactively to test its behavior and tools:
 ```bash
 ./mcp-box run sqlite --workspace /tmp/sandbox-db -- --db /workspace/test.db
 ```
-Run options: `--workspace <path>`, `--network <none|bridge>` (default `none`; `fetch` defaults to `bridge`), `--env KEY=VALUE`, `--entrypoint <cmd>`, `--pids-limit <n>` (default 256), `--memory <size>` (default 1g), `--cpus <n>` (default 2).
+Run options: `--workspace <path>`, `--network <none|bridge>` (default `none`; `fetch` defaults to `bridge`), `--env KEY=VALUE`, `--env-file <path>`, `--entrypoint <cmd>`, `--pids-limit <n>` (default 256), `--memory <size>` (default 1g), `--cpus <n>` (default 2). `--env-file` accepts `KEY=VALUE` lines and `#` comments; values are still visible to the local Docker daemon via `docker inspect`.
 
 ### 3. Build/Force-Update an OCI Image
 Rebuild locally with Nix, or explicitly refresh the published image:
@@ -267,14 +281,28 @@ Rebuild locally with Nix, or explicitly refresh the published image:
 ./mcp-box update sqlite
 ```
 
-### 4. Integration with AI Clients
+### 4. Inspect and Verify a Running Sandbox
+```bash
+./mcp-box doctor
+./mcp-box ps              # or: ps --all
+./mcp-box inspect <id>    # container id/name from ps
+./mcp-box logs <id> --tail 50
+./mcp-box verify sqlite   # requires cosign; checks the published image signature
+./mcp-box prune           # dry run; add --force to remove stale local tags
+```
 
-`mcp-box config <server>` prints a ready-to-paste `mcpServers` JSON block (with an
-absolute path to the binary). The same block works for both Claude Desktop and
-Claude Code.
+Release checksums, SBOMs (`.spdx.json`), build-provenance attestations, and cosign signature/certificate assets are attached to each GitHub release. See `SECURITY.md` for verification commands.
+
+### 5. Integration with AI Clients
+
+`mcp-box config <server>` prints a ready-to-paste config block (with an
+absolute path to the binary and an optional `--workspace <path>`).
+Default output targets Claude Desktop/Claude Code (`mcpServers` shape);
+`--client cursor` and `--client vscode` emit the matching config shape.
 
 ```bash
-./mcp-box config sqlite
+./mcp-box config sqlite --workspace /abs/path/to/workspace
+./mcp-box config filesystem --client vscode --workspace /abs/path/to/workspace
 ```
 
 #### Claude Code (CLI)

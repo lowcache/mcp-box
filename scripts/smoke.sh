@@ -187,6 +187,30 @@ for s in "${servers[@]}"; do
       FAILED=1
       continue
     fi
+
+    ./mcp-box run shell --entrypoint sleep -- 30 >/dev/null 2>&1 &
+    bg_pid=$!
+    limit_cid=""
+    for _ in $(seq 1 50); do
+      limit_cid=$(docker ps -q --filter label=mcp-box.managed=true --filter label=mcp-box.server=shell | head -1 || true)
+      [ -n "$limit_cid" ] && break
+      sleep 0.1
+    done
+    if [ -z "$limit_cid" ]; then
+      echo "FAIL $s: could not find running container to inspect limits"
+      kill "$bg_pid" 2>/dev/null || true
+      wait "$bg_pid" 2>/dev/null || true
+      FAILED=1
+      continue
+    fi
+    limits="$(docker inspect --format '{{.HostConfig.PidsLimit}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}}' "$limit_cid")"
+    docker rm -f "$limit_cid" >/dev/null 2>&1 || true
+    wait "$bg_pid" 2>/dev/null || true
+    if [ "$limits" != "256 1073741824 2000000000 none true" ]; then
+      echo "FAIL $s: unexpected container limits: $limits"
+      FAILED=1
+      continue
+    fi
   fi
 
   echo "PASS $s"
