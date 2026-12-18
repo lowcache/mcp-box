@@ -8,7 +8,7 @@
 # verify initialize + tools/list (and, for sqlite, a tools/call against a
 # custom --db path).
 #
-# Usage: scripts/smoke.sh [server...]   (default: sqlite shell filesystem fetch)
+# Usage: scripts/smoke.sh [server...]   (default: sqlite shell filesystem git fetch)
 #
 # Requires: Docker running, Nix (for image builds), go, jq.
 
@@ -17,7 +17,7 @@ set -euo pipefail
 if [ "$#" -gt 0 ]; then
   servers=("$@")
 else
-  servers=(sqlite shell filesystem fetch)
+  servers=(sqlite shell filesystem git fetch)
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

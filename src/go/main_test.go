@@ -620,6 +620,142 @@ func TestParseRunArgsPolicyPrecedence(t *testing.T) {
 	}
 }
 
+func TestParseRunArgsImageDigest(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	cfg, err := parseRunArgs("shell", []string{"--image-digest", digest})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.imageDigest != digest {
+		t.Errorf("imageDigest = %q", cfg.imageDigest)
+	}
+	for _, bad := range []string{"", "sha256:abc", "sha512:" + strings.Repeat("a", 64), "sha256:" + strings.Repeat("G", 64)} {
+		if _, err := parseRunArgs("shell", []string{"--image-digest", bad}); err == nil {
+			t.Errorf("image-digest %q expected error", bad)
+		}
+	}
+
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	body := fmt.Sprintf(`{"image_digest":%q}`, digest)
+	if err := os.WriteFile(policyPath, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = parseRunArgs("shell", []string{"--policy", policyPath})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.imageDigest != digest {
+		t.Errorf("policy imageDigest = %q", cfg.imageDigest)
+	}
+	cliDigest := "sha256:" + strings.Repeat("b", 64)
+	cfg, err = parseRunArgs("shell", []string{"--policy", policyPath, "--image-digest", cliDigest})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.imageDigest != cliDigest {
+		t.Errorf("CLI imageDigest = %q, want %q", cfg.imageDigest, cliDigest)
+	}
+	badPolicy := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badPolicy, []byte(`{"image_digest":"bogus"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseRunArgs("shell", []string{"--policy", badPolicy}); err == nil {
+		t.Error("expected error for invalid policy image_digest")
+	}
+}
+
+func TestComposeSpecAndConfig(t *testing.T) {
+	dir := t.TempDir()
+	digest := "sha256:" + strings.Repeat("c", 64)
+	specPath := filepath.Join(dir, "mcp-box.json")
+	body := fmt.Sprintf(`{
+		"servers": {
+			"db": {"type":"sqlite","workspace":"./data","profile":"dev","args":["--db","/workspace/app.db"]},
+			"repo": {"type":"git","workspace":"./repo","profile":"readonly","network":"none","allow_tools":["git_status","git_log"],"image_digest":%q},
+			"files": {"type":"filesystem","workspace":"./files","workspace_readonly":true,"pids_limit":"128","memory":"512m","cpus":"1.5","runtime":"runc","env":["A=1"],"deny_tools":["move_file"],"approve_tools":["read_file"],"approval_hook":"true"}
+		}
+	}`, digest)
+	if err := os.WriteFile(specPath, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := readComposeSpec(specPath)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := spec.Servers["db"].Workspace; got != filepath.Join(dir, "data") {
+		t.Errorf("db workspace = %q", got)
+	}
+	if got := spec.Servers["repo"].Workspace; got != filepath.Join(dir, "repo") {
+		t.Errorf("repo workspace = %q", got)
+	}
+
+	claudeAny, err := buildComposeConfig(spec, "/bin/mcp-box", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude := claudeAny.(clientConfig)
+	if len(claude.McpServers) != 3 {
+		t.Fatalf("got %d servers, want 3", len(claude.McpServers))
+	}
+	dbArgs := claude.McpServers["mcp-box-db"].Args
+	if !reflect.DeepEqual(dbArgs[len(dbArgs)-3:], []string{"--", "--db", "/workspace/app.db"}) {
+		t.Errorf("db server args = %v", dbArgs)
+	}
+	repoArgs := claude.McpServers["mcp-box-repo"].Args
+	joined := strings.Join(repoArgs, " ")
+	for _, want := range []string{"run git", "--profile readonly", "--workspace " + filepath.Join(dir, "repo"), "--network none", "--allow-tools git_status,git_log", "--image-digest " + digest} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("repo args missing %q in %s", want, joined)
+		}
+	}
+	filesArgs := strings.Join(claude.McpServers["mcp-box-files"].Args, " ")
+	for _, want := range []string{"--workspace-readonly", "--pids-limit 128", "--memory 512m", "--cpus 1.5", "--runtime runc", "--env A=1", "--deny-tools move_file", "--approve-tools read_file", "--approval-hook true", "-- /workspace"} {
+		if !strings.Contains(filesArgs, want) {
+			t.Errorf("files args missing %q in %s", want, filesArgs)
+		}
+	}
+
+	vscodeAny, err := buildComposeConfig(spec, "/bin/mcp-box", "vscode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := vscodeAny.(vscodeConfig).Servers["mcp-box-repo"]; !ok {
+		t.Error("vscode compose config missing repo server")
+	}
+	if _, err := buildComposeConfig(spec, "/bin/mcp-box", "emacs"); err == nil {
+		t.Error("expected error for unknown client")
+	}
+
+	badSpecs := []string{
+		`{}`,
+		`{"servers":{"a":{"type":"nope"}}}`,
+		`{"servers":{"-bad":{"type":"shell"}}}`,
+		`{"servers":{"a":{"type":"shell","profile":"wide-open"}}}`,
+		`{"servers":{"a":{"type":"shell","network":"host"}}}`,
+		`{"servers":{"a":{"type":"shell","approve_tools":["x"]}}}`,
+		`{"servers":{"a":{"type":"shell","memory":"1.5g"}}}`,
+		`{"servers":{"a":{"type":"shell","image_digest":"bogus"}}}`,
+		`{"servers":{"a":{"type":"shell"}},"unknown":1}`,
+	}
+	for i, bad := range badSpecs {
+		p := filepath.Join(dir, fmt.Sprintf("bad%d.json", i))
+		if err := os.WriteFile(p, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readComposeSpec(p); err == nil {
+			t.Errorf("readComposeSpec(%s) expected error", bad)
+		}
+	}
+
+	if client, err := parseSpecConfigArgs([]string{"--client", "cursor"}); err != nil || client != "cursor" {
+		t.Errorf("parseSpecConfigArgs = %q, %v", client, err)
+	}
+	if _, err := parseSpecConfigArgs([]string{"--bogus"}); err == nil {
+		t.Error("expected error for unknown spec config option")
+	}
+}
+
 func TestToolPolicyFilterAndMessages(t *testing.T) {
 	cfg, err := parseRunArgs("shell", []string{
 		"--allow-tools", "run_command,list_tables",
@@ -781,7 +917,7 @@ func TestDockerRunArgs(t *testing.T) {
 		"--tmpfs /run:rw,noexec,nosuid,nodev,size=16m",
 		"--cap-drop=ALL",
 		"--security-opt no-new-privileges:true",
-		fmt.Sprintf("--user %d:%d", os.Getuid(), os.Getgid()),
+		strings.Join(userArgs(), " "),
 		"--network none",
 		"--pids-limit " + defaultPidsLimit,
 		"--memory " + defaultMemory,

@@ -38,7 +38,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SERVERS: "sqlite shell filesystem fetch"
+  SERVERS: "sqlite shell filesystem git fetch"
 
 jobs:
   prep:

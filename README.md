@@ -103,6 +103,8 @@ container escape.
 - `mcp-box update <server>` — rebuild (if Nix is present) or pull this version's image
 - `mcp-box verify <server>` — verify the published image signature with cosign
 - `mcp-box config <server>` — print paste-ready client config
+- `mcp-box config --spec <path>` — generate a multi-server client config from a JSON spec
+- `mcp-box digest <server>` — print the local image id and repo digests for pinning
 - `mcp-box doctor` — check Docker, Nix, cosign, and local images
 - `mcp-box ps [--all]` — list running (or all) mcp-box containers
 - `mcp-box inspect <container>` — inspect a running mcp-box container
@@ -139,6 +141,7 @@ mcp-box config sqlite
 | **`sqlite`** | Python | `sqlite3` CLI, `fastmcp` SDK | `none` | High-performance, isolated database querying. |
 | **`shell`** | Python | `bash`, `ripgrep`, `fd`, `git`, `curl`, `jq`, `sqlite`, `tar` | `none` | Safe, sandboxed script running and file operations. |
 | **`filesystem`** | Node.js | `ripgrep`, `fd`, `git` | `none` | Scoped filesystem read/write and code searching. |
+| **`git`** | Python | `git` | `none` | Read-only Git inspection (`status`, `log`, `diff`, `show`, `branches`). |
 | **`fetch`** | Python | `curl`, in-container SSRF egress guard | `bridge` | Safe, isolated web fetching and scraping. |
 
 ---
@@ -149,6 +152,8 @@ Delivered:
 - **`ps` / `inspect` / `logs`** for live sandbox inspection (containers are labeled `mcp-box.managed=true`)
 - **`doctor`** for Docker/Nix/cosign/local-image diagnostics
 - **`prune`** with dry-run default and `--force` to remove old local image tags
+- **Multi-server spec configs** (`config --spec`), image digest pinning (`digest` + `--image-digest`), and a checksum-verifying install script
+- **`git` curated sandbox** with read-only inspection tools (in addition to sqlite, shell, filesystem, fetch)
 - **Signed releases and images**: keyless cosign signatures, SBOMs, build provenance, and `mcp-box verify <server>`
 - **Fetch SSRF guard** for the default networked profile
 - **Policy profiles** (`readonly`, `dev`, `trusted`, `internet-off`, `internet-on`), strict JSON policy files, read-only workspaces, and optional `--runtime` passthrough
@@ -157,10 +162,10 @@ Delivered:
 - **Rootless engine override** via `MCP_BOX_ENGINE` (e.g. `podman`)
 
 Planned:
-- **Compose-style specs** for multi-server setups
-- **Pinned image digests** for reproducible, reviewable execution
+- **Embedded per-version image digest manifests** (release-published digests)
 - **Secrets injection** without exposing values in Docker environment metadata
 - **Optional microVM backend** for hostile workloads
+- **Published Windows release assets** (CLI cross-compiles today; WSL recommended for containers)
 
 ---
 
@@ -214,16 +219,18 @@ Depending on your host environment, you can install and run `mcp-box` with three
 
 ### Option A: Pre-built Go Binary (No Nix / Docker-only)
 For systems that only have Docker installed:
-1. **Download the compiled CLI binary** (pick the asset matching your OS/arch — `linux`/`darwin`, `amd64`/`arm64`):
+1. **Install with the checksum-verifying script** (linux/darwin, amd64/arm64):
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/lowcache/mcp-box/main/scripts/install.sh | bash
+   ```
+   Or download the binary manually:
    ```bash
    curl -sSL https://github.com/lowcache/mcp-box/releases/latest/download/mcp-box-linux-amd64 -o mcp-box
-   chmod +x mcp-box
+   chmod +x mcp-box && mv mcp-box ~/.local/bin/
    ```
-2. **Move to PATH** (Optional):
-   ```bash
-   mv mcp-box ~/.local/bin/  # Or another folder in your PATH
-   ```
+2. **Verify the release** (recommended): release checksums are signed keylessly with cosign; see [SECURITY.md](SECURITY.md) for the verification commands and SBOM/provenance assets.
 *On first execution, `mcp-box` will automatically detect the absence of Nix and pull the pre-built OCI images from `ghcr.io/lowcache` into your local Docker daemon.*
+*Windows users can run the Linux binary through WSL or build the CLI from source (`GOOS=windows go build`); the CLI has platform-specific UID mapping support.*
 
 ### Option B: From Source via Nix Flake (Nix/NixOS)
 For systems running Nix/NixOS:
@@ -350,6 +357,25 @@ Default output targets Claude Desktop/Claude Code (`mcpServers` shape);
 ./mcp-box config sqlite --workspace /abs/path/to/workspace
 ./mcp-box config filesystem --client vscode --workspace /abs/path/to/workspace
 ```
+
+For multi-server client configs, pass a spec file to `config --spec`:
+
+```json
+{
+  "servers": {
+    "db": {"type": "sqlite", "workspace": "./data", "profile": "dev", "args": ["--db", "/workspace/app.db"]},
+    "repo": {"type": "git", "workspace": "./repo", "profile": "readonly", "allow_tools": ["git_status", "git_log"]},
+    "files": {"type": "filesystem", "workspace": "./src", "workspace_readonly": true}
+  }
+}
+```
+
+```bash
+./mcp-box config --spec mcp-box.json --client claude
+./mcp-box config --spec mcp-box.json --client vscode
+```
+
+Copy an image digest for pinning with `mcp-box digest <server>`, then pass it via `--image-digest sha256:...` or the policy/spec `image_digest` field.
 
 #### Claude Code (CLI)
 

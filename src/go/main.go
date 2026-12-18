@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var supportedServers = []string{"sqlite", "shell", "filesystem", "fetch"}
+var supportedServers = []string{"sqlite", "shell", "filesystem", "git", "fetch"}
 
 // version is stamped at build time with -ldflags "-X main.version=<v>". The
 // packaging is the single source of truth for it, so a released binary cannot
@@ -44,11 +44,13 @@ Commands:
   verify <server>                 Verify the published image signature with cosign.
   list                            List pre-configured MCP servers.
   config <server> [options]       Generate a client configuration JSON.
+  config --spec <path> [--client <c>]  Generate multi-server config from a spec file.
   doctor                          Check Docker, Nix, cosign, and local images.
   ps [--all]                      List running mcp-box containers.
   inspect <container>             Inspect a running mcp-box container.
   logs <container> [--tail N]     Show logs from a running mcp-box container.
   audit [--tail N]                Show recent events from the local audit log.
+  digest <server>                 Print the local image id and repo digests.
   prune [--force]                 Remove local images for other mcp-box versions.
   version                         Print the mcp-box version.
   help                            Show this help menu.
@@ -66,6 +68,7 @@ Run Options:
       --memory <size>             Container memory limit, e.g. 512m or 2g (Default: 1g)
       --cpus <n>                  CPU limit, e.g. 1.5 (Default: 2)
       --runtime <name>            Docker runtime (e.g. runsc for gVisor)
+      --image-digest <sha256:..>  Require the local image to match this digest
       --audit-log <path|off>      Audit log path (Default: XDG state dir, or off)
       --allow-tools <a,b>         Comma-separated tool allowlist (others are hidden/blocked)
       --deny-tools <a,b>          Comma-separated tool denylist (wins over allowlist)
@@ -279,6 +282,69 @@ func ensureImage(server string) error {
 	return refreshImage(server)
 }
 
+type localImageInfo struct {
+	ID          string   `json:"Id"`
+	RepoDigests []string `json:"RepoDigests"`
+}
+
+func inspectLocalImage(name string) (localImageInfo, error) {
+	out, err := exec.Command(containerEngine(), "image", "inspect", name).Output()
+	if err != nil {
+		return localImageInfo{}, fmt.Errorf("failed to inspect image %s: %w", name, err)
+	}
+	var images []localImageInfo
+	if err := json.Unmarshal(out, &images); err != nil || len(images) == 0 {
+		return localImageInfo{}, fmt.Errorf("failed to parse image inspect output for %s", name)
+	}
+	return images[0], nil
+}
+
+func verifyImageDigest(server, expected string) error {
+	if expected == "" {
+		return nil
+	}
+	name := localImageName(server)
+	info, err := inspectLocalImage(name)
+	if err != nil {
+		return err
+	}
+	if info.ID == expected {
+		return nil
+	}
+	for _, digest := range info.RepoDigests {
+		if strings.HasSuffix(digest, "@"+expected) {
+			return nil
+		}
+	}
+	return fmt.Errorf("image digest mismatch for %s: expected %s, got image id %s (repo digests: %s)",
+		name, expected, info.ID, strings.Join(info.RepoDigests, ", "))
+}
+
+func cmdDigest(server string) error {
+	if !isSupportedServer(server) {
+		return fmt.Errorf("unknown MCP server: '%s'. Available: %s", server, strings.Join(supportedServers, ", "))
+	}
+	if err := checkDocker(); err != nil {
+		return err
+	}
+	info, err := inspectLocalImage(localImageName(server))
+	if err != nil {
+		return fmt.Errorf("image %s not available locally (run 'mcp-box pull %s' or 'mcp-box build %s'): %w",
+			localImageName(server), server, server, err)
+	}
+	out, err := json.MarshalIndent(map[string]any{
+		"server":       server,
+		"image":        localImageName(server),
+		"id":           info.ID,
+		"repo_digests": info.RepoDigests,
+	}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal digest output: %w", err)
+	}
+	fmt.Println(string(out))
+	return nil
+}
+
 // runConfig holds the parsed result of the `run` subcommand's options.
 type runConfig struct {
 	profile           string
@@ -293,6 +359,7 @@ type runConfig struct {
 	memory            string
 	cpus              string
 	runtime           string
+	imageDigest       string
 	auditLog          string
 	allowTools        []string
 	denyTools         []string
@@ -329,6 +396,7 @@ type policyFile struct {
 	Memory            string   `json:"memory"`
 	CPUs              string   `json:"cpus"`
 	Runtime           string   `json:"runtime"`
+	ImageDigest       string   `json:"image_digest"`
 	AuditLog          string   `json:"audit_log"`
 	Env               []string `json:"env"`
 	AllowTools        []string `json:"allow_tools"`
@@ -339,6 +407,20 @@ type policyFile struct {
 
 func isValidRuntime(name string) bool {
 	return strings.TrimSpace(name) != "" && !strings.HasPrefix(name, "-") && !strings.ContainsAny(name, " \t\r\n")
+}
+
+func isValidImageDigest(digest string) bool {
+	const prefix = "sha256:"
+	if !strings.HasPrefix(digest, prefix) || len(digest) != len(prefix)+64 {
+		return false
+	}
+	for _, r := range digest[len(prefix):] {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func validateToolList(label string, tools []string) error {
@@ -381,6 +463,9 @@ func readPolicyFile(path string) (*policyFile, error) {
 	}
 	if pf.Runtime != "" && !isValidRuntime(pf.Runtime) {
 		return nil, fmt.Errorf("invalid policy file %s: invalid runtime %q", path, pf.Runtime)
+	}
+	if pf.ImageDigest != "" && !isValidImageDigest(pf.ImageDigest) {
+		return nil, fmt.Errorf("invalid policy file %s: invalid image_digest %q", path, pf.ImageDigest)
 	}
 	for _, env := range pf.Env {
 		if !isValidEnv(env) {
@@ -449,6 +534,9 @@ func scanSetFlags(args []string) map[string]bool {
 			i++
 		case "--runtime":
 			set["runtime"] = true
+			i++
+		case "--image-digest":
+			set["image_digest"] = true
 			i++
 		case "--audit-log":
 			set["audit"] = true
@@ -628,6 +716,15 @@ parseLoop:
 			}
 			cfg.runtime = runArgs[i+1]
 			i++
+		case "--image-digest":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: image-digest requires an argument")
+			}
+			if !isValidImageDigest(runArgs[i+1]) {
+				return runConfig{}, fmt.Errorf("error: image-digest must be sha256:<64 lowercase hex> (got %q)", runArgs[i+1])
+			}
+			cfg.imageDigest = runArgs[i+1]
+			i++
 		case "--audit-log":
 			if i+1 >= len(runArgs) {
 				return runConfig{}, fmt.Errorf("error: audit-log requires an argument")
@@ -750,6 +847,9 @@ parseLoop:
 	if !setFlags["runtime"] && pf != nil && pf.Runtime != "" {
 		cfg.runtime = pf.Runtime
 	}
+	if !setFlags["image_digest"] && pf != nil && pf.ImageDigest != "" {
+		cfg.imageDigest = pf.ImageDigest
+	}
 	if !setFlags["audit"] && pf != nil && pf.AuditLog != "" {
 		cfg.auditLog = pf.AuditLog
 	}
@@ -806,15 +906,17 @@ func dockerRunArgs(server string, cfg runConfig, imageName, workspaceMount strin
 		"--tmpfs", "/run:rw,noexec,nosuid,nodev,size=16m",
 		"--cap-drop=ALL",
 		"--security-opt", "no-new-privileges:true",
-		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+	}
+	args = append(args, userArgs()...)
+	args = append(args,
 		"--network", cfg.network,
 		"--pids-limit", cfg.pidsLimit,
 		"--memory", cfg.memory,
 		"--cpus", cfg.cpus,
 		"--label", "mcp-box.managed=true",
-		"--label", "mcp-box.server=" + server,
-		"--label", "mcp-box.version=" + version,
-	}
+		"--label", "mcp-box.server="+server,
+		"--label", "mcp-box.version="+version,
+	)
 
 	if cfg.runtime != "" {
 		args = append(args, "--runtime", cfg.runtime)
@@ -1108,6 +1210,9 @@ func cmdRun(server string, runArgs []string) error {
 	if err := ensureImage(server); err != nil {
 		return err
 	}
+	if err := verifyImageDigest(server, cfg.imageDigest); err != nil {
+		return err
+	}
 
 	workspaceMount := ""
 	absWorkspace := ""
@@ -1149,6 +1254,7 @@ func cmdRun(server string, runArgs []string) error {
 			CPUs:              cfg.cpus,
 			Runtime:           cfg.runtime,
 			Image:             localImageName(server),
+			ImageDigest:       cfg.imageDigest,
 			AllowTools:        cfg.allowTools,
 			DenyTools:         cfg.denyTools,
 			ApproveTools:      cfg.approveTools,
@@ -1211,6 +1317,7 @@ type auditEvent struct {
 	CPUs              string   `json:"cpus,omitempty"`
 	Runtime           string   `json:"runtime,omitempty"`
 	Image             string   `json:"image,omitempty"`
+	ImageDigest       string   `json:"image_digest,omitempty"`
 	AllowTools        []string `json:"allow_tools,omitempty"`
 	DenyTools         []string `json:"deny_tools,omitempty"`
 	ApproveTools      []string `json:"approve_tools,omitempty"`
@@ -1337,6 +1444,7 @@ func cmdList() {
 	fmt.Println("  - sqlite      (Python FastMCP, SQLite DB tool execution)")
 	fmt.Println("  - shell       (Python FastMCP, sandboxed secure terminal command environment)")
 	fmt.Println("  - filesystem  (NodeJS Official, scoped file/directory management)")
+	fmt.Println("  - git         (Python FastMCP, read-only Git inspection tools)")
 	fmt.Println("  - fetch       (Python Official + SSRF guard, isolated safe web fetcher)")
 }
 
@@ -1646,6 +1754,247 @@ func buildClientConfig(server, executablePath string, opts configOptions) (any, 
 	}
 }
 
+func configTarget(client string) string {
+	switch client {
+	case "cursor":
+		return "'.cursor/mcp.json'"
+	case "vscode":
+		return "'.vscode/mcp.json'"
+	default:
+		return "'claude_desktop_config.json' or '.mcp.json'"
+	}
+}
+
+func parseSpecConfigArgs(args []string) (string, error) {
+	client := "claude"
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--client":
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("config: --client requires an argument")
+			}
+			client = args[i+1]
+			switch client {
+			case "claude", "cursor", "vscode":
+			default:
+				return "", fmt.Errorf("config: client must be one of: claude, cursor, vscode (got %q)", client)
+			}
+			i++
+		default:
+			return "", fmt.Errorf("config: unknown option %q", args[i])
+		}
+	}
+	return client, nil
+}
+
+type composeServer struct {
+	Type              string   `json:"type"`
+	Workspace         string   `json:"workspace"`
+	Profile           string   `json:"profile"`
+	WorkspaceReadonly *bool    `json:"workspace_readonly"`
+	Network           string   `json:"network"`
+	Env               []string `json:"env"`
+	PidsLimit         string   `json:"pids_limit"`
+	Memory            string   `json:"memory"`
+	CPUs              string   `json:"cpus"`
+	Runtime           string   `json:"runtime"`
+	ImageDigest       string   `json:"image_digest"`
+	AllowTools        []string `json:"allow_tools"`
+	DenyTools         []string `json:"deny_tools"`
+	ApproveTools      []string `json:"approve_tools"`
+	ApprovalHook      string   `json:"approval_hook"`
+	Args              []string `json:"args"`
+}
+
+type composeSpec struct {
+	Servers map[string]composeServer `json:"servers"`
+}
+
+func isValidServerAlias(alias string) bool {
+	if alias == "" || strings.HasPrefix(alias, "-") {
+		return false
+	}
+	for _, r := range alias {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func readComposeSpec(path string) (*composeSpec, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read spec file %s: %w", path, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var spec composeSpec
+	if err := dec.Decode(&spec); err != nil {
+		return nil, fmt.Errorf("invalid spec file %s: %w", path, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("invalid spec file %s: trailing data", path)
+	}
+	if len(spec.Servers) == 0 {
+		return nil, fmt.Errorf("invalid spec file %s: no servers defined", path)
+	}
+	baseDir := filepath.Dir(path)
+	for alias, srv := range spec.Servers {
+		if !isValidServerAlias(alias) {
+			return nil, fmt.Errorf("invalid spec file %s: invalid server alias %q", path, alias)
+		}
+		if !isSupportedServer(srv.Type) {
+			return nil, fmt.Errorf("invalid spec file %s: server %q has unknown type %q", path, alias, srv.Type)
+		}
+		if srv.Profile != "" && !isValidProfile(srv.Profile) {
+			return nil, fmt.Errorf("invalid spec file %s: server %q has unknown profile %q", path, alias, srv.Profile)
+		}
+		if srv.Network != "" && !isValidNetwork(srv.Network) {
+			return nil, fmt.Errorf("invalid spec file %s: server %q network must be none or bridge", path, alias)
+		}
+		if srv.PidsLimit != "" && !isValidPidsLimit(srv.PidsLimit) {
+			return nil, fmt.Errorf("invalid spec file %s: server %q pids_limit must be a positive integer", path, alias)
+		}
+		if srv.Memory != "" && !isValidMemory(srv.Memory) {
+			return nil, fmt.Errorf("invalid spec file %s: server %q has invalid memory %q", path, alias, srv.Memory)
+		}
+		if srv.CPUs != "" && !isValidCPUs(srv.CPUs) {
+			return nil, fmt.Errorf("invalid spec file %s: server %q cpus must be a positive number", path, alias)
+		}
+		if srv.Runtime != "" && !isValidRuntime(srv.Runtime) {
+			return nil, fmt.Errorf("invalid spec file %s: server %q has invalid runtime %q", path, alias, srv.Runtime)
+		}
+		if srv.ImageDigest != "" && !isValidImageDigest(srv.ImageDigest) {
+			return nil, fmt.Errorf("invalid spec file %s: server %q has invalid image_digest %q", path, alias, srv.ImageDigest)
+		}
+		for _, env := range srv.Env {
+			if !isValidEnv(env) {
+				return nil, fmt.Errorf("invalid spec file %s: server %q env entry must be KEY=VALUE", path, alias)
+			}
+		}
+		if err := validateToolList("spec "+path+" server "+alias, append(append([]string{}, srv.AllowTools...), append(append([]string{}, srv.DenyTools...), srv.ApproveTools...)...)); err != nil {
+			return nil, err
+		}
+		if (len(srv.ApproveTools) > 0) != (srv.ApprovalHook != "") {
+			return nil, fmt.Errorf("invalid spec file %s: server %q approve_tools and approval_hook must be set together", path, alias)
+		}
+		if srv.Workspace != "" && !filepath.IsAbs(srv.Workspace) {
+			srv.Workspace = filepath.Join(baseDir, srv.Workspace)
+			spec.Servers[alias] = srv
+		}
+	}
+	return &spec, nil
+}
+
+func composeServerArgs(srv composeServer) []string {
+	args := []string{"run", srv.Type}
+	if srv.Profile != "" {
+		args = append(args, "--profile", srv.Profile)
+	}
+	if srv.Workspace != "" {
+		args = append(args, "--workspace", srv.Workspace)
+	}
+	if srv.WorkspaceReadonly != nil && *srv.WorkspaceReadonly {
+		args = append(args, "--workspace-readonly")
+	}
+	if srv.Network != "" {
+		args = append(args, "--network", srv.Network)
+	}
+	for _, env := range srv.Env {
+		args = append(args, "--env", env)
+	}
+	if srv.PidsLimit != "" {
+		args = append(args, "--pids-limit", srv.PidsLimit)
+	}
+	if srv.Memory != "" {
+		args = append(args, "--memory", srv.Memory)
+	}
+	if srv.CPUs != "" {
+		args = append(args, "--cpus", srv.CPUs)
+	}
+	if srv.Runtime != "" {
+		args = append(args, "--runtime", srv.Runtime)
+	}
+	if srv.ImageDigest != "" {
+		args = append(args, "--image-digest", srv.ImageDigest)
+	}
+	if len(srv.AllowTools) > 0 {
+		args = append(args, "--allow-tools", strings.Join(srv.AllowTools, ","))
+	}
+	if len(srv.DenyTools) > 0 {
+		args = append(args, "--deny-tools", strings.Join(srv.DenyTools, ","))
+	}
+	if len(srv.ApproveTools) > 0 {
+		args = append(args, "--approve-tools", strings.Join(srv.ApproveTools, ","))
+	}
+	if srv.ApprovalHook != "" {
+		args = append(args, "--approval-hook", srv.ApprovalHook)
+	}
+	if srv.Type == "sqlite" && len(srv.Args) == 0 {
+		args = append(args, "--", "--db", "/workspace/db.sqlite")
+	} else if srv.Type == "filesystem" && len(srv.Args) == 0 {
+		args = append(args, "--", "/workspace")
+	} else if len(srv.Args) > 0 {
+		args = append(args, "--")
+		args = append(args, srv.Args...)
+	}
+	return args
+}
+
+func buildComposeConfig(spec *composeSpec, executablePath, client string) (any, error) {
+	if client == "" {
+		client = "claude"
+	}
+	names := make([]string, 0, len(spec.Servers))
+	for alias := range spec.Servers {
+		names = append(names, alias)
+	}
+	sort.Strings(names)
+	switch client {
+	case "claude", "cursor":
+		servers := map[string]mcpServerConfig{}
+		for _, alias := range names {
+			servers["mcp-box-"+alias] = mcpServerConfig{Command: executablePath, Args: composeServerArgs(spec.Servers[alias])}
+		}
+		return clientConfig{McpServers: servers}, nil
+	case "vscode":
+		servers := map[string]vscodeServerConfig{}
+		for _, alias := range names {
+			servers["mcp-box-"+alias] = vscodeServerConfig{Type: "stdio", Command: executablePath, Args: composeServerArgs(spec.Servers[alias])}
+		}
+		return vscodeConfig{Servers: servers}, nil
+	default:
+		return nil, fmt.Errorf("config: client must be one of: claude, cursor, vscode (got %q)", client)
+	}
+}
+
+func cmdConfigSpec(specPath string, args []string) error {
+	client, err := parseSpecConfigArgs(args)
+	if err != nil {
+		return err
+	}
+	executablePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("failed to get absolute executable path: %w", err)
+	}
+	spec, err := readComposeSpec(specPath)
+	if err != nil {
+		return err
+	}
+	cfg, err := buildComposeConfig(spec, executablePath, client)
+	if err != nil {
+		return err
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal JSON: %w", err)
+	}
+	fmt.Printf("Add the following snippet to %s:\n\n%s\n", configTarget(client), out)
+	return nil
+}
+
 func cmdConfig(server string, args []string) error {
 	opts, err := parseConfigArgs(args)
 	if err != nil {
@@ -1674,12 +2023,7 @@ func cmdConfig(server string, args []string) error {
 		return fmt.Errorf("failed to marshal JSON: %w", err)
 	}
 
-	target := "'claude_desktop_config.json' or '.mcp.json'"
-	if opts.client == "cursor" {
-		target = "'.cursor/mcp.json'"
-	} else if opts.client == "vscode" {
-		target = "'.vscode/mcp.json'"
-	}
+	target := configTarget(opts.client)
 	fmt.Printf("Add the following snippet to %s:\n\n%s\n", target, out)
 	return nil
 }
@@ -1779,6 +2123,15 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
+	case "digest":
+		if len(os.Args) != 3 {
+			fmt.Fprintln(os.Stderr, "Error: usage: mcp-box digest <server>")
+			os.Exit(1)
+		}
+		if err := cmdDigest(os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
 	case "prune":
 		force := false
 		if len(os.Args) > 3 || (len(os.Args) == 3 && os.Args[2] != "--force") {
@@ -1799,7 +2152,17 @@ func main() {
 			fmt.Fprintln(os.Stderr, "Error: Please specify which MCP server to configure.")
 			os.Exit(1)
 		}
-		if err := cmdConfig(os.Args[2], os.Args[3:]); err != nil {
+		var err error
+		if os.Args[2] == "--spec" {
+			if len(os.Args) < 4 {
+				fmt.Fprintln(os.Stderr, "Error: --spec requires a path.")
+				os.Exit(1)
+			}
+			err = cmdConfigSpec(os.Args[3], os.Args[4:])
+		} else {
+			err = cmdConfig(os.Args[2], os.Args[3:])
+		}
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

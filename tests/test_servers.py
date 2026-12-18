@@ -49,6 +49,7 @@ _install_mcp_stub()
 sqlite_server = _load(os.path.join(ROOT, "src", "sqlite", "server.py"), "sqlite_server")
 shell_server = _load(os.path.join(ROOT, "src", "shell", "server.py"), "shell_server")
 guard_proxy = _load(os.path.join(ROOT, "src", "fetch", "guard_proxy.py"), "guard_proxy")
+git_server = _load(os.path.join(ROOT, "src", "git", "server.py"), "git_server")
 
 
 class SQLiteServerTests(unittest.TestCase):
@@ -193,6 +194,46 @@ class FetchGuardTests(unittest.TestCase):
         port = self._start_proxy()
         response = self._request(port, b"CONNECT 93.184.216.34:22 HTTP/1.1\r\nHost: 93.184.216.34:22\r\n\r\n")
         self.assertTrue(response.startswith(b"HTTP/1.1 403"), response)
+
+
+class GitServerTests(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = self.tmp.name
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        subprocess.run(["git", "-C", self.repo, "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", self.repo, "config", "user.name", "Test"], check=True)
+        with open(os.path.join(self.repo, "hello.txt"), "w") as f:
+            f.write("hello\n")
+        subprocess.run(["git", "-C", self.repo, "add", "hello.txt"], check=True)
+        subprocess.run(["git", "-C", self.repo, "commit", "-q", "-m", "initial commit"], check=True)
+        self._old_repo = git_server.REPO_DIR
+        git_server.REPO_DIR = self.repo
+
+    def tearDown(self):
+        git_server.REPO_DIR = self._old_repo
+        self.tmp.cleanup()
+
+    def test_status_log_branches(self):
+        status = git_server.git_status()
+        self.assertIn("## ", status)
+        with open(os.path.join(self.repo, "new.txt"), "w") as f:
+            f.write("new\n")
+        self.assertIn("new.txt", git_server.git_status())
+        self.assertIn("initial commit", git_server.git_log(5))
+        self.assertIn("Error: limit", git_server.git_log(0))
+        branches = git_server.git_branches().lower()
+        self.assertTrue("main" in branches or "master" in branches)
+
+    def test_diff_show_and_traversal(self):
+        with open(os.path.join(self.repo, "hello.txt"), "w") as f:
+            f.write("changed\n")
+        self.assertIn("changed", git_server.git_diff())
+        self.assertIn("hello", git_server.git_show("HEAD"))
+        self.assertIn("Error: invalid revision", git_server.git_show("--help"))
+        self.assertIn("Error", git_server.git_diff(path="../../etc/passwd"))
 
 
 if __name__ == "__main__":

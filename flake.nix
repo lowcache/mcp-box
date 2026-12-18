@@ -39,6 +39,17 @@
           '';
         };
 
+        # Helper package to wrap the Git MCP script
+        git-server-pkg = pkgs.stdenv.mkDerivation {
+          name = "mcp-server-git-pkg";
+          src = ./src/git;
+          dontBuild = true;
+          installPhase = ''
+            mkdir -p $out/app
+            cp server.py $out/app/server.py
+          '';
+        };
+
         # SSRF guard entrypoint for the fetch server
         fetch-guard-pkg = pkgs.stdenv.mkDerivation {
           name = "mcp-server-fetch-guard-pkg";
@@ -152,6 +163,33 @@
                     pkgs.coreutils
                   ]
                 }"
+              ];
+              WorkingDir = "/workspace";
+            };
+          };
+
+          git = pkgs.dockerTools.streamLayeredImage {
+            name = "mcp-box-git";
+            tag = "latest";
+            contents = [
+              (pkgs.python3.withPackages (ps: [ ps.fastmcp ]))
+              pkgs.git
+              pkgs.bash
+              pkgs.coreutils
+              git-server-pkg
+            ];
+            config = {
+              Entrypoint = [ "python3" "/app/server.py" ];
+              Env = [
+                "PATH=${
+                  pkgs.lib.makeBinPath [
+                    (pkgs.python3.withPackages (ps: [ ps.fastmcp ]))
+                    pkgs.git
+                    pkgs.bash
+                    pkgs.coreutils
+                  ]
+                }"
+                "GIT_REPO_DIR=/workspace"
               ];
               WorkingDir = "/workspace";
             };

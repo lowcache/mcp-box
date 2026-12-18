@@ -43,6 +43,12 @@ it does not replace the container isolation boundary.
 `podman` for rootless setups). `--runtime` passes a container runtime name
 through (for example `runsc` when gVisor is installed).
 
+Image digest pinning (`--image-digest sha256:...`, `image_digest` in policy and
+spec files, or `mcp-box digest <server>` to inspect the local image id/repo
+digests) makes `run` fail closed if the local image does not match the expected
+digest. Release downloads can be verified via `scripts/install.sh`, which checks
+the signed checksum file with cosign when available and always verifies SHA-256.
+
 Documented caveats:
 
 - Environment variables passed with `-e` or `--env-file` are visible to the
