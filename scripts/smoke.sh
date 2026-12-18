@@ -188,6 +188,17 @@ for s in "${servers[@]}"; do
       continue
     fi
 
+    if ./mcp-box run shell --workspace "$ws" --profile readonly --entrypoint bash -- -c 'touch /workspace/ro-test' >/dev/null 2>&1; then
+      echo "FAIL $s: readonly profile allowed a workspace write"
+      FAILED=1
+      continue
+    fi
+    if ! ./mcp-box run shell --workspace "$ws" --profile dev --entrypoint bash -- -c 'touch /workspace/rw-test' >/dev/null 2>&1; then
+      echo "FAIL $s: dev profile workspace write failed"
+      FAILED=1
+      continue
+    fi
+
     ./mcp-box run shell --entrypoint sleep -- 30 >/dev/null 2>&1 &
     bg_pid=$!
     limit_cid=""

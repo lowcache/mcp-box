@@ -31,12 +31,26 @@ cloud-metadata addresses, allows only TCP 80/443, and connects to the validated
 address directly. This blocks common SSRF and metadata-theft paths; it is not a
 general-purpose HTTP firewall.
 
+Tool policy (`--allow-tools`, `--deny-tools`, `--approve-tools`,
+`--approval-hook`, or the equivalent policy-file fields) is enforced by a stdio
+JSON-RPC proxy in the CLI before requests reach the container. `tools/list`
+results are filtered and blocked `tools/call` requests receive a JSON-RPC error.
+Approval hooks run on the host, receive the call arguments on stdin, and must
+exit 0 to allow the call. This is an application-layer guard for tool dispatch;
+it does not replace the container isolation boundary.
+
+`MCP_BOX_ENGINE` selects an alternate compatible container CLI (for example
+`podman` for rootless setups). `--runtime` passes a container runtime name
+through (for example `runsc` when gVisor is installed).
+
 Documented caveats:
 
 - Environment variables passed with `-e` or `--env-file` are visible to the
   local Docker daemon (`docker inspect`). `--env-file` avoids putting values in
   shell history and process arguments, but is not a secret store.
 - A compromised Docker daemon or host kernel is outside the model.
+- The local audit log records launch metadata (server, profile, network, workspace,
+  limits, runtime, exit code, duration); it does not record environment values.
 - Image builds via Nix use the repository's flake lock; published GHCR images
   are version-tagged and signed, but signatures must be verified explicitly
   (`mcp-box verify <server>` or `cosign verify`).
@@ -67,5 +81,5 @@ mcp-box verify sqlite
 ```
 
 `mcp-box verify` runs `cosign verify` against the publish workflow identity
-(`https://github.com/lowcache/mcp-box/.github/workflows/publish-images.yml@refs/tags/v*`)
-and the GitHub OIDC issuer.
+(`https://github.com/lowcache/mcp-box/.github/workflows/publish-images.yml@refs/tags/v*`
+or `@refs/heads/main` for manually dispatched backfills) and the GitHub OIDC issuer.

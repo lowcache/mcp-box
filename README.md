@@ -87,7 +87,8 @@ container escape.
    - If Nix is absent (or the local build fails), `mcp-box` automatically falls back to pulling the pre-built, multi-arch OCI image matching its CLI version directly from the GitHub Container Registry (`ghcr.io/lowcache`), making Nix entirely optional for the end-user.
    - `mcp-box pull <server>` and `mcp-box update <server>` refresh the image explicitly.
 5. **Operations and Verification**:
-   - `mcp-box doctor`, `ps`, `inspect`, `logs`, and `prune` cover local diagnostics, live sandbox inspection, and stale-image cleanup.
+   - `mcp-box doctor`, `ps`, `inspect`, `logs`, `audit`, and `prune` cover local diagnostics, live sandbox inspection, lifecycle audit, and stale-image cleanup.
+   - Policy profiles (`readonly`, `dev`, `trusted`, `internet-off`, `internet-on`), read-only workspaces, optional Docker runtime passthrough via `--runtime` (e.g. gVisor `runsc`), and an append-only JSONL audit log.
    - Published images are signed keylessly with cosign; `mcp-box verify <server>` checks the signature. Release checksums are signed and binaries carry build-provenance attestations and SPDX SBOMs.
 
 ---
@@ -106,6 +107,7 @@ container escape.
 - `mcp-box ps [--all]` — list running (or all) mcp-box containers
 - `mcp-box inspect <container>` — inspect a running mcp-box container
 - `mcp-box logs <container> [--tail N]` — show logs from a running mcp-box container
+- `mcp-box audit [--tail N]` — show recent local audit-log events
 - `mcp-box prune [--force]` — show (or remove) local images for other versions
 - `mcp-box list` — list pre-configured MCP servers
 - `mcp-box version` — print the mcp-box version
@@ -149,13 +151,16 @@ Delivered:
 - **`prune`** with dry-run default and `--force` to remove old local image tags
 - **Signed releases and images**: keyless cosign signatures, SBOMs, build provenance, and `mcp-box verify <server>`
 - **Fetch SSRF guard** for the default networked profile
+- **Policy profiles** (`readonly`, `dev`, `trusted`, `internet-off`, `internet-on`), strict JSON policy files, read-only workspaces, and optional `--runtime` passthrough
+- **Tool policy proxy**: `allow_tools` / `deny_tools` filtering and `approve_tools` with an external approval hook
+- **Append-only JSONL audit log** with `mcp-box audit [--tail N]`
+- **Rootless engine override** via `MCP_BOX_ENGINE` (e.g. `podman`)
 
 Planned:
-- **Policy profiles** for common trust levels: `readonly`, `dev`, `trusted`, `internet-off`, `internet-on`
 - **Compose-style specs** for multi-server setups
-- **Append-only audit logs** for sandbox lifecycle and denied actions
 - **Pinned image digests** for reproducible, reviewable execution
 - **Secrets injection** without exposing values in Docker environment metadata
+- **Optional microVM backend** for hostile workloads
 
 ---
 
@@ -271,7 +276,48 @@ You can launch any server interactively to test its behavior and tools:
 ```bash
 ./mcp-box run sqlite --workspace /tmp/sandbox-db -- --db /workspace/test.db
 ```
-Run options: `--workspace <path>`, `--network <none|bridge>` (default `none`; `fetch` defaults to `bridge`), `--env KEY=VALUE`, `--env-file <path>`, `--entrypoint <cmd>`, `--pids-limit <n>` (default 256), `--memory <size>` (default 1g), `--cpus <n>` (default 2). `--env-file` accepts `KEY=VALUE` lines and `#` comments; values are still visible to the local Docker daemon via `docker inspect`.
+Run options: `--profile <name>`, `--policy <path>`, `--workspace <path>`, `--workspace-readonly`, `--network <none|bridge>` (default `none`; `fetch` defaults to `bridge`), `--env KEY=VALUE`, `--env-file <path>`, `--entrypoint <cmd>`, `--pids-limit <n>` (default 256), `--memory <size>` (default 1g), `--cpus <n>` (default 2), `--runtime <name>`, `--audit-log <path|off>`, `--allow-tools <a,b>`, `--deny-tools <a,b>`, `--approve-tools <a,b>`, `--approval-hook <cmd>`. `--env-file` accepts `KEY=VALUE` lines and `#` comments; values are still visible to the local Docker daemon via `docker inspect`.
+
+`MCP_BOX_ENGINE=podman` selects a compatible container CLI (default `docker`), enabling rootless Podman setups.
+
+#### Policy profiles, policy files, and tool guards
+
+| Profile | Network | Workspace mount |
+| :--- | :--- | :--- |
+| `readonly` | `none` | read-only |
+| `dev` | `none` | read-write |
+| `trusted` | `bridge` | read-write |
+| `internet-off` | `none` | read-write |
+| `internet-on` | `bridge` | read-write |
+
+An explicit `--network` overrides the profile's network; `--workspace-readonly` sets a read-only mount independently. `--runtime` passes a Docker runtime (for example `runsc` when gVisor is installed).
+
+`--policy <path>` loads a strict JSON policy file (unknown fields are rejected). Precedence is CLI flags > policy file > profile > defaults. Relative `workspace` paths resolve against the policy file's directory.
+
+```json
+{
+  "profile": "dev",
+  "network": "none",
+  "workspace": "./workspace",
+  "workspace_readonly": false,
+  "pids_limit": "256",
+  "memory": "1g",
+  "cpus": "2",
+  "runtime": "runc",
+  "audit_log": "off",
+  "env": ["APP_ENV=prod"],
+  "allow_tools": ["run_command"],
+  "deny_tools": ["delete_file"],
+  "approve_tools": ["run_command"],
+  "approval_hook": "scripts/approve.sh"
+}
+```
+
+Tool policy is enforced by a stdio JSON-RPC proxy in the CLI: `tools/list` hides disallowed tools, and disallowed `tools/call` requests are rejected before reaching the server. `deny_tools` wins over `allow_tools`. Tools listed in `approve_tools` require `approval_hook` to exit 0 before the call is forwarded; the hook receives `{"server","tool","arguments"}` JSON on stdin and `MCP_BOX_SERVER`/`MCP_BOX_TOOL` in the environment (its output goes to stderr).
+
+#### Audit log
+
+Every `run` appends start/exit events (server, version, profile, policy, network, workspace, limits, runtime, tool-policy lists, exit code, duration) to `$XDG_STATE_HOME/mcp-box/audit.jsonl` (or `~/.local/state/mcp-box/audit.jsonl`). Override with `--audit-log <path>`, or disable with `--audit-log off` / `MCP_BOX_AUDIT_LOG=off`. View recent events with `mcp-box audit --tail 50`.
 
 ### 3. Build/Force-Update an OCI Image
 Rebuild locally with Nix, or explicitly refresh the published image:

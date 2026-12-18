@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 var supportedServers = []string{"sqlite", "shell", "filesystem", "fetch"}
@@ -45,12 +48,16 @@ Commands:
   ps [--all]                      List running mcp-box containers.
   inspect <container>             Inspect a running mcp-box container.
   logs <container> [--tail N]     Show logs from a running mcp-box container.
+  audit [--tail N]                Show recent events from the local audit log.
   prune [--force]                 Remove local images for other mcp-box versions.
   version                         Print the mcp-box version.
   help                            Show this help menu.
 
 Run Options:
+  -p, --profile <name>            Policy profile: readonly, dev, trusted, internet-off, internet-on
+      --policy <path>             JSON policy file (CLI flags override policy fields)
   -w, --workspace <path>          Host directory to mount at /workspace (Default: none)
+      --workspace-readonly        Mount the workspace read-only
   -n, --network <none|bridge>     Network access mode (Default: none, except fetch defaults to bridge)
   -e, --env KEY=VALUE             Pass custom environment variable (Can be used multiple times)
       --env-file <path>           Read KEY=VALUE environment variables from a file
@@ -58,9 +65,16 @@ Run Options:
       --pids-limit <n>            Max processes/threads in the sandbox (Default: 256)
       --memory <size>             Container memory limit, e.g. 512m or 2g (Default: 1g)
       --cpus <n>                  CPU limit, e.g. 1.5 (Default: 2)
+      --runtime <name>            Docker runtime (e.g. runsc for gVisor)
+      --audit-log <path|off>      Audit log path (Default: XDG state dir, or off)
+      --allow-tools <a,b>         Comma-separated tool allowlist (others are hidden/blocked)
+      --deny-tools <a,b>          Comma-separated tool denylist (wins over allowlist)
+      --approve-tools <a,b>       Tools that require the approval hook before execution
+      --approval-hook <cmd>       Shell command run for approve-tools (exit 0 allows)
 
 Config Options:
       --workspace <path>          Workspace path inserted into the generated config
+      --profile <name>            Policy profile to include in the generated run args
       --client <claude|cursor|vscode>  Client config format (Default: claude)
 
 Example:
@@ -77,10 +91,30 @@ func isSupportedServer(server string) bool {
 	return false
 }
 
+// containerEngine returns the container CLI to use. MCP_BOX_ENGINE allows
+// pointing at a compatible engine such as rootless podman.
+func containerEngine() string {
+	engine := strings.TrimSpace(os.Getenv("MCP_BOX_ENGINE"))
+	if engine == "" {
+		return "docker"
+	}
+	if strings.ContainsAny(engine, "/\\ \t\r\n") || strings.HasPrefix(engine, "-") {
+		return "docker"
+	}
+	for _, r := range engine {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+			continue
+		}
+		return "docker"
+	}
+	return engine
+}
+
 func checkDocker() error {
-	cmd := exec.Command("docker", "info")
+	engine := containerEngine()
+	cmd := exec.Command(engine, "info")
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("Docker daemon is not running or accessible")
+		return fmt.Errorf("%s daemon is not running or accessible", engine)
 	}
 	return nil
 }
@@ -111,7 +145,7 @@ func flakeImageRef(server string) string {
 }
 
 func imageExists(name string) bool {
-	return exec.Command("docker", "image", "inspect", name).Run() == nil
+	return exec.Command(containerEngine(), "image", "inspect", name).Run() == nil
 }
 
 func cmdBuild(server string) error {
@@ -149,7 +183,7 @@ func cmdBuild(server string) error {
 	// Execute stream script and pipe to docker load. Build output stays on
 	// stderr so it never corrupts the MCP JSON-RPC stream on stdout.
 	runScriptCmd := exec.Command(scriptPath)
-	dockerLoadCmd := exec.Command("docker", "load")
+	dockerLoadCmd := exec.Command(containerEngine(), "load")
 	runScriptCmd.Stderr = os.Stderr
 
 	pipe, err := runScriptCmd.StdoutPipe()
@@ -181,7 +215,7 @@ func cmdBuild(server string) error {
 	loadedName := fmt.Sprintf("mcp-box-%s:latest", server)
 	targetName := localImageName(server)
 	if targetName != loadedName {
-		tagCmd := exec.Command("docker", "tag", loadedName, targetName)
+		tagCmd := exec.Command(containerEngine(), "tag", loadedName, targetName)
 		tagCmd.Stdout = os.Stderr
 		tagCmd.Stderr = os.Stderr
 		if err := tagCmd.Run(); err != nil {
@@ -198,7 +232,7 @@ func pullImage(server string) error {
 	local := localImageName(server)
 
 	fmt.Fprintf(os.Stderr, "Pulling %s...\n", remote)
-	pullCmd := exec.Command("docker", "pull", remote)
+	pullCmd := exec.Command(containerEngine(), "pull", remote)
 	pullCmd.Stdout = os.Stderr
 	pullCmd.Stderr = os.Stderr
 	if err := pullCmd.Run(); err != nil {
@@ -206,7 +240,7 @@ func pullImage(server string) error {
 	}
 
 	if local != remote {
-		tagCmd := exec.Command("docker", "tag", remote, local)
+		tagCmd := exec.Command(containerEngine(), "tag", remote, local)
 		tagCmd.Stdout = os.Stderr
 		tagCmd.Stderr = os.Stderr
 		if err := tagCmd.Run(); err != nil {
@@ -247,15 +281,196 @@ func ensureImage(server string) error {
 
 // runConfig holds the parsed result of the `run` subcommand's options.
 type runConfig struct {
-	workspace  string
-	network    string
-	envs       []string
-	envFiles   []string
-	entrypoint string
-	pidsLimit  string
-	memory     string
-	cpus       string
-	serverArgs []string
+	profile           string
+	policyPath        string
+	workspace         string
+	workspaceReadonly bool
+	network           string
+	envs              []string
+	envFiles          []string
+	entrypoint        string
+	pidsLimit         string
+	memory            string
+	cpus              string
+	runtime           string
+	auditLog          string
+	allowTools        []string
+	denyTools         []string
+	approveTools      []string
+	approvalHook      string
+	serverArgs        []string
+}
+
+type profilePolicy struct {
+	network           string
+	workspaceReadonly bool
+}
+
+var profilePolicies = map[string]profilePolicy{
+	"readonly":     {network: "none", workspaceReadonly: true},
+	"dev":          {network: "none"},
+	"trusted":      {network: "bridge"},
+	"internet-off": {network: "none"},
+	"internet-on":  {network: "bridge"},
+}
+
+func isValidProfile(profile string) bool {
+	_, ok := profilePolicies[profile]
+	return ok
+}
+
+// policyFile is the on-disk policy shape accepted by --policy.
+type policyFile struct {
+	Profile           string   `json:"profile"`
+	Network           string   `json:"network"`
+	Workspace         string   `json:"workspace"`
+	WorkspaceReadonly *bool    `json:"workspace_readonly"`
+	PidsLimit         string   `json:"pids_limit"`
+	Memory            string   `json:"memory"`
+	CPUs              string   `json:"cpus"`
+	Runtime           string   `json:"runtime"`
+	AuditLog          string   `json:"audit_log"`
+	Env               []string `json:"env"`
+	AllowTools        []string `json:"allow_tools"`
+	DenyTools         []string `json:"deny_tools"`
+	ApproveTools      []string `json:"approve_tools"`
+	ApprovalHook      string   `json:"approval_hook"`
+}
+
+func isValidRuntime(name string) bool {
+	return strings.TrimSpace(name) != "" && !strings.HasPrefix(name, "-") && !strings.ContainsAny(name, " \t\r\n")
+}
+
+func validateToolList(label string, tools []string) error {
+	for _, tool := range tools {
+		if tool == "" || strings.ContainsAny(tool, " \t\r\n") {
+			return fmt.Errorf("%s: invalid tool name %q", label, tool)
+		}
+	}
+	return nil
+}
+
+func readPolicyFile(path string) (*policyFile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read policy file %s: %w", path, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var pf policyFile
+	if err := dec.Decode(&pf); err != nil {
+		return nil, fmt.Errorf("invalid policy file %s: %w", path, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("invalid policy file %s: trailing data", path)
+	}
+	if pf.Profile != "" && !isValidProfile(pf.Profile) {
+		return nil, fmt.Errorf("invalid policy file %s: unknown profile %q", path, pf.Profile)
+	}
+	if pf.Network != "" && !isValidNetwork(pf.Network) {
+		return nil, fmt.Errorf("invalid policy file %s: network must be none or bridge", path)
+	}
+	if pf.PidsLimit != "" && !isValidPidsLimit(pf.PidsLimit) {
+		return nil, fmt.Errorf("invalid policy file %s: pids_limit must be a positive integer", path)
+	}
+	if pf.Memory != "" && !isValidMemory(pf.Memory) {
+		return nil, fmt.Errorf("invalid policy file %s: invalid memory value %q", path, pf.Memory)
+	}
+	if pf.CPUs != "" && !isValidCPUs(pf.CPUs) {
+		return nil, fmt.Errorf("invalid policy file %s: cpus must be a positive number", path)
+	}
+	if pf.Runtime != "" && !isValidRuntime(pf.Runtime) {
+		return nil, fmt.Errorf("invalid policy file %s: invalid runtime %q", path, pf.Runtime)
+	}
+	for _, env := range pf.Env {
+		if !isValidEnv(env) {
+			return nil, fmt.Errorf("invalid policy file %s: env entry must be KEY=VALUE (got %q)", path, env)
+		}
+	}
+	if err := validateToolList("policy "+path, append(append([]string{}, pf.AllowTools...), append(pf.DenyTools, pf.ApproveTools...)...)); err != nil {
+		return nil, err
+	}
+	if (len(pf.ApproveTools) > 0) != (pf.ApprovalHook != "") {
+		return nil, fmt.Errorf("invalid policy file %s: approve_tools and approval_hook must be set together", path)
+	}
+	return &pf, nil
+}
+
+func parseToolList(value string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, fmt.Errorf("tool list must not be empty")
+	}
+	parts := strings.Split(value, ",")
+	tools := make([]string, 0, len(parts))
+	for _, part := range parts {
+		tool := strings.TrimSpace(part)
+		if err := validateToolList("tool list", []string{tool}); err != nil {
+			return nil, err
+		}
+		tools = append(tools, tool)
+	}
+	return tools, nil
+}
+
+func scanSetFlags(args []string) map[string]bool {
+	set := map[string]bool{}
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--":
+			return set
+		case "-p", "--profile":
+			set["profile"] = true
+			i++
+		case "-w", "--workspace":
+			set["workspace"] = true
+			i++
+		case "--workspace-readonly":
+			set["workspace_ro"] = true
+		case "-n", "--network":
+			set["network"] = true
+			i++
+		case "-e", "--env":
+			set["env"] = true
+			i++
+		case "--env-file":
+			set["env_file"] = true
+			i++
+		case "--entrypoint":
+			set["entrypoint"] = true
+			i++
+		case "--pids-limit":
+			set["pids"] = true
+			i++
+		case "--memory":
+			set["memory"] = true
+			i++
+		case "--cpus":
+			set["cpus"] = true
+			i++
+		case "--runtime":
+			set["runtime"] = true
+			i++
+		case "--audit-log":
+			set["audit"] = true
+			i++
+		case "--policy":
+			set["policy"] = true
+			i++
+		case "--allow-tools":
+			set["allow_tools"] = true
+			i++
+		case "--deny-tools":
+			set["deny_tools"] = true
+			i++
+		case "--approve-tools":
+			set["approve_tools"] = true
+			i++
+		case "--approval-hook":
+			set["approval_hook"] = true
+			i++
+		}
+	}
+	return set
 }
 
 // defaultNetwork returns the default network mode for a given server.
@@ -320,15 +535,27 @@ func parseRunArgs(server string, runArgs []string) (runConfig, error) {
 		cpus:      defaultCPUs,
 	}
 
+parseLoop:
 	for i := 0; i < len(runArgs); i++ {
 		arg := runArgs[i]
 		switch arg {
+		case "-p", "--profile":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: profile requires an argument")
+			}
+			cfg.profile = runArgs[i+1]
+			if !isValidProfile(cfg.profile) {
+				return runConfig{}, fmt.Errorf("error: profile must be one of: readonly, dev, trusted, internet-off, internet-on (got %q)", cfg.profile)
+			}
+			i++
 		case "-w", "--workspace":
 			if i+1 >= len(runArgs) {
 				return runConfig{}, fmt.Errorf("error: workspace requires an argument")
 			}
 			cfg.workspace = runArgs[i+1]
 			i++
+		case "--workspace-readonly":
+			cfg.workspaceReadonly = true
 		case "-n", "--network":
 			if i+1 >= len(runArgs) {
 				return runConfig{}, fmt.Errorf("error: network requires an argument")
@@ -392,12 +619,157 @@ func parseRunArgs(server string, runArgs []string) (runConfig, error) {
 				return runConfig{}, fmt.Errorf("error: cpus must be a positive number (got %q)", cfg.cpus)
 			}
 			i++
+		case "--runtime":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: runtime requires an argument")
+			}
+			if !isValidRuntime(runArgs[i+1]) {
+				return runConfig{}, fmt.Errorf("error: runtime must be a non-empty name (got %q)", runArgs[i+1])
+			}
+			cfg.runtime = runArgs[i+1]
+			i++
+		case "--audit-log":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: audit-log requires an argument")
+			}
+			if strings.TrimSpace(runArgs[i+1]) == "" {
+				return runConfig{}, fmt.Errorf("error: audit-log path must not be empty")
+			}
+			cfg.auditLog = runArgs[i+1]
+			i++
+		case "--policy":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: policy requires an argument")
+			}
+			if strings.TrimSpace(runArgs[i+1]) == "" {
+				return runConfig{}, fmt.Errorf("error: policy path must not be empty")
+			}
+			cfg.policyPath = runArgs[i+1]
+			i++
+		case "--allow-tools":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: allow-tools requires an argument")
+			}
+			tools, err := parseToolList(runArgs[i+1])
+			if err != nil {
+				return runConfig{}, fmt.Errorf("error: %v", err)
+			}
+			cfg.allowTools = append(cfg.allowTools, tools...)
+			i++
+		case "--deny-tools":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: deny-tools requires an argument")
+			}
+			tools, err := parseToolList(runArgs[i+1])
+			if err != nil {
+				return runConfig{}, fmt.Errorf("error: %v", err)
+			}
+			cfg.denyTools = append(cfg.denyTools, tools...)
+			i++
+		case "--approve-tools":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: approve-tools requires an argument")
+			}
+			tools, err := parseToolList(runArgs[i+1])
+			if err != nil {
+				return runConfig{}, fmt.Errorf("error: %v", err)
+			}
+			cfg.approveTools = append(cfg.approveTools, tools...)
+			i++
+		case "--approval-hook":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: approval-hook requires an argument")
+			}
+			if strings.TrimSpace(runArgs[i+1]) == "" {
+				return runConfig{}, fmt.Errorf("error: approval-hook must not be empty")
+			}
+			cfg.approvalHook = runArgs[i+1]
+			i++
 		case "--":
 			cfg.serverArgs = runArgs[i+1:]
-			return cfg, nil
+			break parseLoop
 		default:
 			return runConfig{}, fmt.Errorf("error: unknown run option: %s", arg)
 		}
+	}
+
+	setFlags := scanSetFlags(runArgs)
+	var pf *policyFile
+	if cfg.policyPath != "" {
+		loaded, err := readPolicyFile(cfg.policyPath)
+		if err != nil {
+			return runConfig{}, err
+		}
+		pf = loaded
+	}
+
+	effectiveProfile := cfg.profile
+	if effectiveProfile == "" && pf != nil && pf.Profile != "" {
+		effectiveProfile = pf.Profile
+	}
+	if effectiveProfile != "" && !isValidProfile(effectiveProfile) {
+		return runConfig{}, fmt.Errorf("error: unknown profile %q", effectiveProfile)
+	}
+	profile := profilePolicy{}
+	if effectiveProfile != "" {
+		profile = profilePolicies[effectiveProfile]
+	}
+	cfg.profile = effectiveProfile
+
+	if !setFlags["network"] {
+		if profile.network != "" {
+			cfg.network = profile.network
+		}
+		if pf != nil && pf.Network != "" {
+			cfg.network = pf.Network
+		}
+	}
+	if !setFlags["workspace_ro"] {
+		if pf != nil && pf.WorkspaceReadonly != nil {
+			cfg.workspaceReadonly = *pf.WorkspaceReadonly
+		} else {
+			cfg.workspaceReadonly = profile.workspaceReadonly
+		}
+	}
+	if !setFlags["workspace"] && pf != nil && pf.Workspace != "" {
+		workspace := pf.Workspace
+		if !filepath.IsAbs(workspace) {
+			workspace = filepath.Join(filepath.Dir(cfg.policyPath), workspace)
+		}
+		cfg.workspace = workspace
+	}
+	if !setFlags["pids"] && pf != nil && pf.PidsLimit != "" {
+		cfg.pidsLimit = pf.PidsLimit
+	}
+	if !setFlags["memory"] && pf != nil && pf.Memory != "" {
+		cfg.memory = pf.Memory
+	}
+	if !setFlags["cpus"] && pf != nil && pf.CPUs != "" {
+		cfg.cpus = pf.CPUs
+	}
+	if !setFlags["runtime"] && pf != nil && pf.Runtime != "" {
+		cfg.runtime = pf.Runtime
+	}
+	if !setFlags["audit"] && pf != nil && pf.AuditLog != "" {
+		cfg.auditLog = pf.AuditLog
+	}
+	if !setFlags["allow_tools"] && pf != nil && len(pf.AllowTools) > 0 {
+		cfg.allowTools = append([]string{}, pf.AllowTools...)
+	}
+	if !setFlags["deny_tools"] && pf != nil && len(pf.DenyTools) > 0 {
+		cfg.denyTools = append([]string{}, pf.DenyTools...)
+	}
+	if !setFlags["approve_tools"] && pf != nil && len(pf.ApproveTools) > 0 {
+		cfg.approveTools = append([]string{}, pf.ApproveTools...)
+	}
+	if !setFlags["approval_hook"] && pf != nil && pf.ApprovalHook != "" {
+		cfg.approvalHook = pf.ApprovalHook
+	}
+	if pf != nil && len(pf.Env) > 0 {
+		cfg.envs = append(append([]string{}, pf.Env...), cfg.envs...)
+	}
+	if (len(cfg.approveTools) > 0) != (cfg.approvalHook != "") {
+		return runConfig{}, fmt.Errorf("error: approve-tools and approval-hook must be set together")
 	}
 
 	return cfg, nil
@@ -444,6 +816,10 @@ func dockerRunArgs(server string, cfg runConfig, imageName, workspaceMount strin
 		"--label", "mcp-box.version=" + version,
 	}
 
+	if cfg.runtime != "" {
+		args = append(args, "--runtime", cfg.runtime)
+	}
+
 	if workspaceMount != "" {
 		args = append(args, "--mount", workspaceMount)
 	}
@@ -459,6 +835,251 @@ func dockerRunArgs(server string, cfg runConfig, imageName, workspaceMount strin
 	args = append(args, imageName)
 	args = append(args, cfg.serverArgs...)
 	return args
+}
+
+type toolPolicy struct {
+	server  string
+	allow   map[string]bool
+	deny    map[string]bool
+	approve map[string]bool
+	hook    string
+}
+
+func newToolPolicy(server string, cfg runConfig) *toolPolicy {
+	if len(cfg.allowTools) == 0 && len(cfg.denyTools) == 0 && len(cfg.approveTools) == 0 && cfg.approvalHook == "" {
+		return nil
+	}
+	p := &toolPolicy{
+		server:  server,
+		allow:   map[string]bool{},
+		deny:    map[string]bool{},
+		approve: map[string]bool{},
+		hook:    cfg.approvalHook,
+	}
+	for _, t := range cfg.allowTools {
+		p.allow[t] = true
+	}
+	for _, t := range cfg.denyTools {
+		p.deny[t] = true
+	}
+	for _, t := range cfg.approveTools {
+		p.approve[t] = true
+	}
+	return p
+}
+
+func (p *toolPolicy) allowed(name string) bool {
+	if p == nil {
+		return true
+	}
+	if p.deny[name] {
+		return false
+	}
+	if len(p.allow) > 0 && !p.allow[name] {
+		return false
+	}
+	return true
+}
+
+func (p *toolPolicy) needsApproval(name string) bool {
+	return p != nil && p.hook != "" && p.approve[name]
+}
+
+func (p *toolPolicy) approveCall(tool string, args json.RawMessage) error {
+	if !p.needsApproval(tool) {
+		return nil
+	}
+	if len(args) == 0 {
+		args = json.RawMessage("{}")
+	}
+	payload, err := json.Marshal(map[string]any{
+		"server":    p.server,
+		"tool":      tool,
+		"arguments": args,
+	})
+	if err != nil {
+		return err
+	}
+	hook := exec.Command("sh", "-c", p.hook)
+	hook.Stdin = bytes.NewReader(append(payload, '\n'))
+	hook.Stdout = os.Stderr
+	hook.Stderr = os.Stderr
+	hook.Env = append(os.Environ(), "MCP_BOX_SERVER="+p.server, "MCP_BOX_TOOL="+tool)
+	if err := hook.Run(); err != nil {
+		return fmt.Errorf("approval hook rejected tool %q: %w", tool, err)
+	}
+	return nil
+}
+
+func jsonRPCErrorLine(id json.RawMessage, message string) []byte {
+	payload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage(id),
+		"error": map[string]any{
+			"code":    -32603,
+			"message": message,
+		},
+	}
+	data, _ := json.Marshal(payload)
+	return append(data, '\n')
+}
+
+func (p *toolPolicy) processClientMessage(line []byte, writeOut func([]byte) error) (bool, error) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return true, nil
+	}
+	var req map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		return true, nil
+	}
+	var method string
+	if raw, ok := req["method"]; !ok || json.Unmarshal(raw, &method) != nil {
+		return true, nil
+	}
+	if method != "tools/call" {
+		return true, nil
+	}
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if raw, ok := req["params"]; ok {
+		_ = json.Unmarshal(raw, &params)
+	}
+	id, hasID := req["id"]
+	respondError := func(message string) error {
+		if !hasID || string(bytes.TrimSpace(id)) == "null" {
+			return nil
+		}
+		return writeOut(jsonRPCErrorLine(id, message))
+	}
+	if !p.allowed(params.Name) {
+		return false, respondError(fmt.Sprintf("tool call blocked by mcp-box policy: %s", params.Name))
+	}
+	if p.needsApproval(params.Name) {
+		if err := p.approveCall(params.Name, params.Arguments); err != nil {
+			return false, respondError(err.Error())
+		}
+	}
+	return true, nil
+}
+
+func filterToolsResponse(line []byte, p *toolPolicy) ([]byte, bool) {
+	if p == nil {
+		return line, false
+	}
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(line), &msg); err != nil {
+		return line, false
+	}
+	resultRaw, ok := msg["result"]
+	if !ok {
+		return line, false
+	}
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(resultRaw, &result); err != nil {
+		return line, false
+	}
+	toolsRaw, ok := result["tools"]
+	if !ok {
+		return line, false
+	}
+	var tools []json.RawMessage
+	if err := json.Unmarshal(toolsRaw, &tools); err != nil {
+		return line, false
+	}
+	kept := make([]json.RawMessage, 0, len(tools))
+	for _, raw := range tools {
+		var tool struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(raw, &tool); err != nil {
+			continue
+		}
+		if p.allowed(tool.Name) {
+			kept = append(kept, raw)
+		}
+	}
+	encodedTools, err := json.Marshal(kept)
+	if err != nil {
+		return line, false
+	}
+	result["tools"] = encodedTools
+	encodedResult, err := json.Marshal(result)
+	if err != nil {
+		return line, false
+	}
+	msg["result"] = encodedResult
+	encodedMsg, err := json.Marshal(msg)
+	if err != nil {
+		return line, false
+	}
+	return encodedMsg, true
+}
+
+func runWithToolPolicy(dockerArgs []string, policy *toolPolicy) error {
+	cmd := exec.Command(containerEngine(), dockerArgs...)
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("failed to open container stdin: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("failed to open container stdout: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	var outMu sync.Mutex
+	writeOut := func(data []byte) error {
+		outMu.Lock()
+		defer outMu.Unlock()
+		_, err := os.Stdout.Write(data)
+		return err
+	}
+
+	go func() {
+		reader := bufio.NewReader(os.Stdin)
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				forward, writeErr := policy.processClientMessage(line, writeOut)
+				if writeErr != nil {
+					break
+				}
+				if forward {
+					if _, err := stdin.Write(line); err != nil {
+						break
+					}
+				}
+			}
+			if readErr != nil {
+				break
+			}
+		}
+		_ = stdin.Close()
+	}()
+
+	reader := bufio.NewReader(stdout)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			out := line
+			if filtered, changed := filterToolsResponse(line, policy); changed {
+				out = append(filtered, '\n')
+			}
+			if err := writeOut(out); err != nil {
+				break
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	return cmd.Wait()
 }
 
 func cmdRun(server string, runArgs []string) error {
@@ -489,6 +1110,7 @@ func cmdRun(server string, runArgs []string) error {
 	}
 
 	workspaceMount := ""
+	absWorkspace := ""
 	if cfg.workspace != "" {
 		absPath, err := filepath.Abs(cfg.workspace)
 		if err != nil {
@@ -500,18 +1122,194 @@ func cmdRun(server string, runArgs []string) error {
 		if err := os.MkdirAll(absPath, 0755); err != nil {
 			return fmt.Errorf("failed to create workspace directory: %w", err)
 		}
+		absWorkspace = absPath
 		workspaceMount = fmt.Sprintf("type=bind,source=%s,target=/workspace", absPath)
+		if cfg.workspaceReadonly {
+			workspaceMount += ",readonly"
+		}
 	}
 
 	dockerArgs := dockerRunArgs(server, cfg, localImageName(server), workspaceMount)
+	policy := newToolPolicy(server, cfg)
+	auditPath := resolveAuditLogPath(cfg.auditLog)
+	started := time.Now()
+	if auditPath != "" {
+		ev := auditEvent{
+			Time:              started.UTC().Format(time.RFC3339Nano),
+			Event:             "start",
+			Server:            server,
+			Version:           version,
+			Profile:           cfg.profile,
+			Policy:            cfg.policyPath,
+			Network:           cfg.network,
+			Workspace:         absWorkspace,
+			WorkspaceReadonly: cfg.workspaceReadonly,
+			PidsLimit:         cfg.pidsLimit,
+			Memory:            cfg.memory,
+			CPUs:              cfg.cpus,
+			Runtime:           cfg.runtime,
+			Image:             localImageName(server),
+			AllowTools:        cfg.allowTools,
+			DenyTools:         cfg.denyTools,
+			ApproveTools:      cfg.approveTools,
+		}
+		if err := appendAuditEvent(auditPath, ev); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to write audit log %s: %v\n", auditPath, err)
+		}
+	}
 
-	// Execute Docker sandbox and directly forward all standard input/output streams
-	cmd := exec.Command("docker", dockerArgs...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	// Execute the sandbox. With tool restrictions configured, proxy JSON-RPC
+	// over stdio to enforce allow/deny/approval before forwarding tool calls.
+	var runErr error
+	if policy != nil {
+		runErr = runWithToolPolicy(dockerArgs, policy)
+	} else {
+		cmd := exec.Command(containerEngine(), dockerArgs...)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		runErr = cmd.Run()
+	}
+	if auditPath != "" {
+		exitCode := 0
+		errText := ""
+		if runErr != nil {
+			exitCode = 1
+			errText = runErr.Error()
+			if exitErr, ok := runErr.(*exec.ExitError); ok {
+				exitCode = exitErr.ExitCode()
+			}
+		}
+		ev := auditEvent{
+			Time:       time.Now().UTC().Format(time.RFC3339Nano),
+			Event:      "exit",
+			Server:     server,
+			Version:    version,
+			ExitCode:   &exitCode,
+			DurationMS: time.Since(started).Milliseconds(),
+			Error:      errText,
+		}
+		if err := appendAuditEvent(auditPath, ev); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to write audit log %s: %v\n", auditPath, err)
+		}
+	}
+	return runErr
+}
 
-	return cmd.Run()
+type auditEvent struct {
+	Time              string   `json:"time"`
+	Event             string   `json:"event"`
+	Server            string   `json:"server"`
+	Version           string   `json:"version,omitempty"`
+	Profile           string   `json:"profile,omitempty"`
+	Policy            string   `json:"policy,omitempty"`
+	Network           string   `json:"network,omitempty"`
+	Workspace         string   `json:"workspace,omitempty"`
+	WorkspaceReadonly bool     `json:"workspace_readonly,omitempty"`
+	PidsLimit         string   `json:"pids_limit,omitempty"`
+	Memory            string   `json:"memory,omitempty"`
+	CPUs              string   `json:"cpus,omitempty"`
+	Runtime           string   `json:"runtime,omitempty"`
+	Image             string   `json:"image,omitempty"`
+	AllowTools        []string `json:"allow_tools,omitempty"`
+	DenyTools         []string `json:"deny_tools,omitempty"`
+	ApproveTools      []string `json:"approve_tools,omitempty"`
+	ExitCode          *int     `json:"exit_code,omitempty"`
+	DurationMS        int64    `json:"duration_ms,omitempty"`
+	Error             string   `json:"error,omitempty"`
+}
+
+func resolveAuditLogPath(flagValue string) string {
+	if flagValue != "" {
+		if flagValue == "off" {
+			return ""
+		}
+		return flagValue
+	}
+	if env := strings.TrimSpace(os.Getenv("MCP_BOX_AUDIT_LOG")); env != "" {
+		if env == "off" {
+			return ""
+		}
+		return env
+	}
+	if state := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); state != "" {
+		return filepath.Join(state, "mcp-box", "audit.jsonl")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "state", "mcp-box", "audit.jsonl")
+}
+
+func appendAuditEvent(path string, ev auditEvent) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	_, err = f.Write(data)
+	return err
+}
+
+func parseAuditArgs(args []string) (int, error) {
+	tail := 50
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--tail" && i+1 < len(args) && isValidPidsLimit(args[i+1]) {
+			n, _ := strconv.Atoi(args[i+1])
+			tail = n
+			i++
+			continue
+		}
+		return 0, fmt.Errorf("audit: unknown or invalid argument %q", args[i])
+	}
+	return tail, nil
+}
+
+func tailLines(lines []string, n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	if n >= len(lines) {
+		return lines
+	}
+	return lines[len(lines)-n:]
+}
+
+func cmdAudit(args []string) error {
+	tail, err := parseAuditArgs(args)
+	if err != nil {
+		return err
+	}
+	path := resolveAuditLogPath("")
+	if path == "" {
+		fmt.Println("Audit logging is disabled (MCP_BOX_AUDIT_LOG=off).")
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			fmt.Printf("No audit log at %s.\n", path)
+			return nil
+		}
+		return fmt.Errorf("failed to read audit log %s: %w", path, err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) == 1 && lines[0] == "" {
+		lines = nil
+	}
+	for _, line := range tailLines(lines, tail) {
+		fmt.Println(line)
+	}
+	return nil
 }
 
 func cmdPull(server string) error {
@@ -544,16 +1342,17 @@ func cmdList() {
 
 func cmdDoctor() error {
 	fmt.Println("mcp-box doctor")
+	engine := containerEngine()
 	dockerOK := checkDocker() == nil
 	if dockerOK {
-		versionOut, err := exec.Command("docker", "version", "--format", "{{.Server.Version}}").Output()
+		versionOut, err := exec.Command(engine, "version", "--format", "{{.Server.Version}}").Output()
 		if err == nil && strings.TrimSpace(string(versionOut)) != "" {
-			fmt.Printf("  docker: ok (%s)\n", strings.TrimSpace(string(versionOut)))
+			fmt.Printf("  %s: ok (%s)\n", engine, strings.TrimSpace(string(versionOut)))
 		} else {
-			fmt.Println("  docker: ok")
+			fmt.Printf("  %s: ok\n", engine)
 		}
 	} else {
-		fmt.Println("  docker: unavailable")
+		fmt.Printf("  %s: unavailable\n", engine)
 	}
 	if _, err := exec.LookPath("nix"); err == nil {
 		fmt.Println("  nix: present (local image builds enabled)")
@@ -575,7 +1374,7 @@ func cmdDoctor() error {
 	}
 	fmt.Printf("  cli: mcp-box %s\n", version)
 	if !dockerOK {
-		return fmt.Errorf("Docker daemon is not accessible")
+		return fmt.Errorf("%s daemon is not accessible", engine)
 	}
 	return nil
 }
@@ -592,7 +1391,7 @@ func cmdPs(all bool) error {
 		"--filter", "label=mcp-box.managed=true",
 		"--format", `table {{.ID}}\t{{.Label "mcp-box.server"}}\t{{.Image}}\t{{.Status}}\t{{.Names}}`,
 	)
-	cmd := exec.Command("docker", args...)
+	cmd := exec.Command(containerEngine(), args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -618,7 +1417,7 @@ func cmdInspect(container string) error {
 	if err := checkDocker(); err != nil {
 		return err
 	}
-	cmd := exec.Command("docker", "inspect", "--type", "container", container)
+	cmd := exec.Command(containerEngine(), "inspect", "--type", "container", container)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -645,7 +1444,7 @@ func cmdLogs(args []string) error {
 	if err := checkDocker(); err != nil {
 		return err
 	}
-	cmd := exec.Command("docker", dockerArgs...)
+	cmd := exec.Command(containerEngine(), dockerArgs...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -680,7 +1479,7 @@ func cmdPrune(force bool) error {
 	if err := checkDocker(); err != nil {
 		return err
 	}
-	out, err := exec.Command("docker", "images", "--format", "{{.Repository}}:{{.Tag}}").Output()
+	out, err := exec.Command(containerEngine(), "images", "--format", "{{.Repository}}:{{.Tag}}").Output()
 	if err != nil {
 		return fmt.Errorf("failed to list local images: %w", err)
 	}
@@ -699,7 +1498,7 @@ func cmdPrune(force bool) error {
 	}
 	for _, ref := range stale {
 		fmt.Println("Removing " + ref)
-		cmd := exec.Command("docker", "rmi", ref)
+		cmd := exec.Command(containerEngine(), "rmi", ref)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
@@ -710,7 +1509,7 @@ func cmdPrune(force bool) error {
 }
 
 func cosignVerifyArgs(server string) []string {
-	identity := `^https://github\.com/lowcache/mcp-box/\.github/workflows/publish-images\.yml@refs/tags/v.*$`
+	identity := `^https://github\.com/lowcache/mcp-box/\.github/workflows/publish-images\.yml@refs/(tags/v.*|heads/main)$`
 	return []string{
 		"verify",
 		"--certificate-identity-regexp", identity,
@@ -760,6 +1559,7 @@ const placeholderWorkspace = "/absolute/path/to/your/workspace"
 type configOptions struct {
 	workspace string
 	client    string
+	profile   string
 }
 
 func parseConfigArgs(args []string) (configOptions, error) {
@@ -774,6 +1574,15 @@ func parseConfigArgs(args []string) (configOptions, error) {
 				return configOptions{}, fmt.Errorf("config: workspace path must not be empty")
 			}
 			opts.workspace = args[i+1]
+			i++
+		case "--profile":
+			if i+1 >= len(args) {
+				return configOptions{}, fmt.Errorf("config: --profile requires an argument")
+			}
+			if !isValidProfile(args[i+1]) {
+				return configOptions{}, fmt.Errorf("config: profile must be one of: readonly, dev, trusted, internet-off, internet-on (got %q)", args[i+1])
+			}
+			opts.profile = args[i+1]
 			i++
 		case "--client":
 			if i+1 >= len(args) {
@@ -793,11 +1602,15 @@ func parseConfigArgs(args []string) (configOptions, error) {
 	return opts, nil
 }
 
-func buildServerArgs(server, workspace string) ([]string, error) {
+func buildServerArgs(server, workspace, profile string) ([]string, error) {
 	if !isSupportedServer(server) {
 		return nil, fmt.Errorf("unknown MCP server: '%s'", server)
 	}
-	args := []string{"run", server, "--workspace", workspace}
+	args := []string{"run", server}
+	if profile != "" {
+		args = append(args, "--profile", profile)
+	}
+	args = append(args, "--workspace", workspace)
 	if server == "sqlite" {
 		args = append(args, "--", "--db", "/workspace/db.sqlite")
 	} else if server == "filesystem" {
@@ -807,7 +1620,7 @@ func buildServerArgs(server, workspace string) ([]string, error) {
 }
 
 func buildClientConfig(server, executablePath string, opts configOptions) (any, error) {
-	args, err := buildServerArgs(server, opts.workspace)
+	args, err := buildServerArgs(server, opts.workspace, opts.profile)
 	if err != nil {
 		return nil, err
 	}
@@ -958,6 +1771,11 @@ func main() {
 		}
 	case "logs":
 		if err := cmdLogs(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "audit":
+		if err := cmdAudit(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

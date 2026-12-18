@@ -332,6 +332,383 @@ func TestParseRunArgsEnvFile(t *testing.T) {
 	}
 }
 
+func TestParseRunArgsProfilesAndControls(t *testing.T) {
+	tests := []struct {
+		name            string
+		server          string
+		args            []string
+		wantProfile     string
+		wantNetwork     string
+		wantWorkspaceRO bool
+		wantRuntime     string
+		wantAuditLog    string
+		wantErr         bool
+	}{
+		{name: "readonly profile", server: "sqlite", args: []string{"--profile", "readonly"}, wantProfile: "readonly", wantNetwork: "none", wantWorkspaceRO: true},
+		{name: "dev profile forces none on fetch", server: "fetch", args: []string{"--profile", "dev"}, wantProfile: "dev", wantNetwork: "none"},
+		{name: "internet-off profile forces none on fetch", server: "fetch", args: []string{"-p", "internet-off"}, wantProfile: "internet-off", wantNetwork: "none"},
+		{name: "internet-on enables bridge", server: "sqlite", args: []string{"--profile", "internet-on"}, wantProfile: "internet-on", wantNetwork: "bridge"},
+		{name: "trusted enables bridge", server: "sqlite", args: []string{"--profile", "trusted"}, wantProfile: "trusted", wantNetwork: "bridge"},
+		{name: "explicit network overrides profile", server: "sqlite", args: []string{"--profile", "readonly", "--network", "bridge"}, wantProfile: "readonly", wantNetwork: "bridge", wantWorkspaceRO: true},
+		{name: "workspace-readonly flag", server: "shell", args: []string{"--workspace-readonly"}, wantNetwork: "none", wantWorkspaceRO: true},
+		{name: "runtime flag", server: "shell", args: []string{"--runtime", "runsc"}, wantNetwork: "none", wantRuntime: "runsc"},
+		{name: "audit log flag", server: "shell", args: []string{"--audit-log", "off"}, wantNetwork: "none", wantAuditLog: "off"},
+		{name: "invalid profile", server: "shell", args: []string{"--profile", "wide-open"}, wantErr: true},
+		{name: "missing profile argument", server: "shell", args: []string{"--profile"}, wantErr: true},
+		{name: "missing runtime argument", server: "shell", args: []string{"--runtime"}, wantErr: true},
+		{name: "empty runtime", server: "shell", args: []string{"--runtime", ""}, wantErr: true},
+		{name: "dash runtime", server: "shell", args: []string{"--runtime", "--privileged"}, wantErr: true},
+		{name: "missing audit-log argument", server: "shell", args: []string{"--audit-log"}, wantErr: true},
+		{name: "profile followed by double dash", server: "sqlite", args: []string{"--profile", "trusted", "--", "--db", "/workspace/x"}, wantProfile: "trusted", wantNetwork: "bridge"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := parseRunArgs(tt.server, tt.args)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("parseRunArgs(%q, %v) = %+v, want error", tt.server, tt.args, cfg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.profile != tt.wantProfile {
+				t.Errorf("profile = %q, want %q", cfg.profile, tt.wantProfile)
+			}
+			if cfg.network != tt.wantNetwork {
+				t.Errorf("network = %q, want %q", cfg.network, tt.wantNetwork)
+			}
+			if cfg.workspaceReadonly != tt.wantWorkspaceRO {
+				t.Errorf("workspaceReadonly = %v, want %v", cfg.workspaceReadonly, tt.wantWorkspaceRO)
+			}
+			if cfg.runtime != tt.wantRuntime {
+				t.Errorf("runtime = %q, want %q", cfg.runtime, tt.wantRuntime)
+			}
+			if cfg.auditLog != tt.wantAuditLog {
+				t.Errorf("auditLog = %q, want %q", cfg.auditLog, tt.wantAuditLog)
+			}
+		})
+	}
+}
+
+func TestDockerRunArgsRuntime(t *testing.T) {
+	cfg, err := parseRunArgs("shell", []string{"--runtime", "runsc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := dockerRunArgs("shell", cfg, "mcp-box-shell:latest", "")
+	if !strings.Contains(strings.Join(args, " "), "--runtime runsc") {
+		t.Errorf("missing --runtime runsc in %v", args)
+	}
+}
+
+func TestResolveAuditLogPath(t *testing.T) {
+	t.Setenv("MCP_BOX_AUDIT_LOG", "")
+	t.Setenv("XDG_STATE_HOME", "/tmp/xdg-state")
+	if got := resolveAuditLogPath(""); got != "/tmp/xdg-state/mcp-box/audit.jsonl" {
+		t.Errorf("default audit path = %q", got)
+	}
+	if got := resolveAuditLogPath("off"); got != "" {
+		t.Errorf("flag off = %q, want empty", got)
+	}
+	if got := resolveAuditLogPath("/tmp/custom.jsonl"); got != "/tmp/custom.jsonl" {
+		t.Errorf("flag path = %q", got)
+	}
+	t.Setenv("MCP_BOX_AUDIT_LOG", "/tmp/env.jsonl")
+	if got := resolveAuditLogPath(""); got != "/tmp/env.jsonl" {
+		t.Errorf("env audit path = %q", got)
+	}
+	t.Setenv("MCP_BOX_AUDIT_LOG", "off")
+	if got := resolveAuditLogPath(""); got != "" {
+		t.Errorf("env off = %q, want empty", got)
+	}
+}
+
+func TestAuditEventsAndTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "audit.jsonl")
+	code := 0
+	if err := appendAuditEvent(path, auditEvent{Time: "t1", Event: "start", Server: "shell", Network: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendAuditEvent(path, auditEvent{Time: "t2", Event: "exit", Server: "shell", ExitCode: &code}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d audit lines, want 2", len(lines))
+	}
+	var ev auditEvent
+	if err := json.Unmarshal([]byte(lines[0]), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Event != "start" || ev.Server != "shell" {
+		t.Errorf("unexpected event: %+v", ev)
+	}
+	if got := tailLines([]string{"a", "b", "c"}, 2); !reflect.DeepEqual(got, []string{"b", "c"}) {
+		t.Errorf("tailLines = %v", got)
+	}
+	if got, err := parseAuditArgs([]string{"--tail", "5"}); err != nil || got != 5 {
+		t.Errorf("parseAuditArgs tail = %d, err=%v", got, err)
+	}
+	if _, err := parseAuditArgs([]string{"--tail"}); err == nil {
+		t.Error("expected error for missing tail value")
+	}
+}
+
+func TestContainerEngine(t *testing.T) {
+	t.Setenv("MCP_BOX_ENGINE", "")
+	if got := containerEngine(); got != "docker" {
+		t.Errorf("default engine = %q, want docker", got)
+	}
+	t.Setenv("MCP_BOX_ENGINE", "podman")
+	if got := containerEngine(); got != "podman" {
+		t.Errorf("engine = %q, want podman", got)
+	}
+	for _, bad := range []string{"./podman", "-x", "po dman", "pod/man"} {
+		t.Setenv("MCP_BOX_ENGINE", bad)
+		if got := containerEngine(); got != "docker" {
+			t.Errorf("engine(%q) = %q, want docker fallback", bad, got)
+		}
+	}
+}
+
+func TestReadPolicyFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.json")
+	valid := `{"profile":"readonly","network":"none","workspace":"ws","workspace_readonly":false,"pids_limit":"128","memory":"512m","cpus":"1.5","runtime":"runsc","audit_log":"off","env":["A=1"],"allow_tools":["run_command"],"deny_tools":["other"],"approve_tools":["run_command"],"approval_hook":"true"}`
+	if err := os.WriteFile(path, []byte(valid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pf, err := readPolicyFile(path)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if pf.Profile != "readonly" || pf.WorkspaceReadonly == nil || *pf.WorkspaceReadonly {
+		t.Errorf("unexpected policy parse: %+v", pf)
+	}
+	badCases := []string{
+		`{"bogus":1}`,
+		`{"network":"host"}`,
+		`{"profile":"wide-open"}`,
+		`{"pids_limit":"0"}`,
+		`{"memory":"1.5g"}`,
+		`{"cpus":"two"}`,
+		`{"runtime":"--privileged"}`,
+		`{"env":["NOT_AN_ENV"]}`,
+		`{"allow_tools":[""]}`,
+		`{"approve_tools":["x"]}`,
+		`{"approval_hook":"true"}`,
+		`{"network":"none"} trailing`,
+	}
+	for i, body := range badCases {
+		p := filepath.Join(dir, fmt.Sprintf("bad%d.json", i))
+		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readPolicyFile(p); err == nil {
+			t.Errorf("readPolicyFile(%s) expected error", body)
+		}
+	}
+	if _, err := readPolicyFile(filepath.Join(dir, "missing.json")); err == nil {
+		t.Error("expected error for missing policy file")
+	}
+}
+
+func TestParseRunArgsPolicyPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	policyBody := `{
+		"profile":"readonly",
+		"network":"bridge",
+		"workspace":"ws",
+		"workspace_readonly":false,
+		"pids_limit":"128",
+		"memory":"512m",
+		"cpus":"1.5",
+		"runtime":"runsc",
+		"audit_log":"off",
+		"env":["POLICY=1"],
+		"allow_tools":["run_command","list_tables"],
+		"deny_tools":["fetch"],
+		"approve_tools":["run_command"],
+		"approval_hook":"true"
+	}`
+	if err := os.WriteFile(policyPath, []byte(policyBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := parseRunArgs("shell", []string{"--policy", policyPath})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.profile != "readonly" || cfg.network != "bridge" {
+		t.Errorf("profile/network = %q/%q, want readonly/bridge", cfg.profile, cfg.network)
+	}
+	if cfg.workspace != filepath.Join(dir, "ws") {
+		t.Errorf("workspace = %q, want policy-dir-relative path", cfg.workspace)
+	}
+	if cfg.workspaceReadonly {
+		t.Error("policy workspace_readonly=false should override readonly profile")
+	}
+	if cfg.pidsLimit != "128" || cfg.memory != "512m" || cfg.cpus != "1.5" {
+		t.Errorf("limits = %q/%q/%q", cfg.pidsLimit, cfg.memory, cfg.cpus)
+	}
+	if cfg.runtime != "runsc" || cfg.auditLog != "off" {
+		t.Errorf("runtime/audit = %q/%q", cfg.runtime, cfg.auditLog)
+	}
+	if !reflect.DeepEqual(cfg.envs, []string{"POLICY=1"}) {
+		t.Errorf("envs = %v", cfg.envs)
+	}
+	if !reflect.DeepEqual(cfg.allowTools, []string{"run_command", "list_tables"}) ||
+		!reflect.DeepEqual(cfg.denyTools, []string{"fetch"}) ||
+		!reflect.DeepEqual(cfg.approveTools, []string{"run_command"}) ||
+		cfg.approvalHook != "true" {
+		t.Errorf("tool policy = %+v", cfg)
+	}
+
+	cliCfg, err := parseRunArgs("shell", []string{
+		"--policy", policyPath,
+		"--profile", "trusted",
+		"--network", "none",
+		"--workspace", "/tmp/cli-ws",
+		"--workspace-readonly",
+		"--pids-limit", "64",
+		"--runtime", "runc",
+		"--audit-log", "/tmp/audit.jsonl",
+		"--allow-tools", "other",
+		"--deny-tools", "x",
+		"--approve-tools", "foo",
+		"--approval-hook", "false",
+		"--env", "CLI=2",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cliCfg.profile != "trusted" || cliCfg.network != "none" || cliCfg.workspace != "/tmp/cli-ws" || !cliCfg.workspaceReadonly {
+		t.Errorf("CLI overrides failed: %+v", cliCfg)
+	}
+	if cliCfg.pidsLimit != "64" || cliCfg.memory != "512m" || cliCfg.cpus != "1.5" {
+		t.Errorf("limits = %q/%q/%q", cliCfg.pidsLimit, cliCfg.memory, cliCfg.cpus)
+	}
+	if cliCfg.runtime != "runc" || cliCfg.auditLog != "/tmp/audit.jsonl" {
+		t.Errorf("runtime/audit = %q/%q", cliCfg.runtime, cliCfg.auditLog)
+	}
+	if !reflect.DeepEqual(cliCfg.envs, []string{"POLICY=1", "CLI=2"}) {
+		t.Errorf("envs order = %v", cliCfg.envs)
+	}
+	if !reflect.DeepEqual(cliCfg.allowTools, []string{"other"}) ||
+		!reflect.DeepEqual(cliCfg.denyTools, []string{"x"}) ||
+		!reflect.DeepEqual(cliCfg.approveTools, []string{"foo"}) ||
+		cliCfg.approvalHook != "false" {
+		t.Errorf("CLI tool overrides failed: %+v", cliCfg)
+	}
+
+	for _, args := range [][]string{
+		{"--approve-tools", "run_command"},
+		{"--approval-hook", "true"},
+		{"--allow-tools", ""},
+		{"--allow-tools", "a,,b"},
+	} {
+		if _, err := parseRunArgs("shell", args); err == nil {
+			t.Errorf("parseRunArgs(%v) expected error", args)
+		}
+	}
+}
+
+func TestToolPolicyFilterAndMessages(t *testing.T) {
+	cfg, err := parseRunArgs("shell", []string{
+		"--allow-tools", "run_command,list_tables",
+		"--deny-tools", "list_tables",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newToolPolicy("shell", cfg)
+	if !p.allowed("run_command") || p.allowed("list_tables") || p.allowed("other") {
+		t.Errorf("allowed() unexpected: %v %v %v", p.allowed("run_command"), p.allowed("list_tables"), p.allowed("other"))
+	}
+
+	response := []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"run_command"},{"name":"list_tables"},{"name":"other"}],"nextCursor":"x"}}` + "\n")
+	filtered, changed := filterToolsResponse(response, p)
+	if !changed {
+		t.Fatal("expected tools/list response to be filtered")
+	}
+	var msg struct {
+		ID     int `json:"id"`
+		Result struct {
+			Tools      []struct{ Name string } `json:"tools"`
+			NextCursor string                  `json:"nextCursor"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(filtered, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Result.Tools) != 1 || msg.Result.Tools[0].Name != "run_command" || msg.Result.NextCursor != "x" {
+		t.Errorf("filtered tools = %+v", msg)
+	}
+
+	var out []string
+	writeOut := func(data []byte) error {
+		out = append(out, string(data))
+		return nil
+	}
+	forward, err := p.processClientMessage([]byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_tables","arguments":{}}}`), writeOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forward || len(out) != 1 {
+		t.Fatalf("denied call forward=%v out=%v", forward, out)
+	}
+	var errResp map[string]any
+	if err := json.Unmarshal([]byte(out[0]), &errResp); err != nil {
+		t.Fatalf("invalid error response: %v", err)
+	}
+	if errResp["id"].(float64) != 7 || errResp["error"] == nil {
+		t.Errorf("unexpected error response: %v", errResp)
+	}
+	forward, err = p.processClientMessage([]byte(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"id"}}}`), writeOut)
+	if err != nil || !forward {
+		t.Errorf("allowed call forward=%v err=%v", forward, err)
+	}
+	forward, err = p.processClientMessage([]byte(`{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}`), writeOut)
+	if err != nil || !forward {
+		t.Errorf("tools/list forward=%v err=%v", forward, err)
+	}
+
+	// Approval hook allow/deny paths.
+	approveCfg, err := parseRunArgs("shell", []string{
+		"--approve-tools", "run_command",
+		"--approval-hook", "cat >/dev/null",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved := newToolPolicy("shell", approveCfg)
+	if forward, err := approved.processClientMessage([]byte(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"id"}}}`), writeOut); err != nil || !forward {
+		t.Errorf("approved call forward=%v err=%v", forward, err)
+	}
+	denyCfg, err := parseRunArgs("shell", []string{
+		"--approve-tools", "run_command",
+		"--approval-hook", "exit 1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied := newToolPolicy("shell", denyCfg)
+	out = nil
+	if forward, err := denied.processClientMessage([]byte(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"id"}}}`), writeOut); err != nil || forward {
+		t.Errorf("rejected call forward=%v err=%v", forward, err)
+	}
+	if len(out) != 1 || !strings.Contains(out[0], "approval hook rejected") {
+		t.Errorf("expected approval denial response, got %v", out)
+	}
+}
+
 func TestImageNaming(t *testing.T) {
 	old := version
 	t.Cleanup(func() { version = old })
