@@ -63,6 +63,7 @@ Run Options:
   -n, --network <none|bridge>     Network access mode (Default: none, except fetch defaults to bridge)
   -e, --env KEY=VALUE             Pass custom environment variable (Can be used multiple times)
       --env-file <path>           Read KEY=VALUE environment variables from a file
+      --secret KEY=HOSTPATH       Mount a host file read-only at /run/secrets/KEY; sets KEY_FILE
       --entrypoint <cmd>          Override the server command (debugging; args after -- go to <cmd>)
       --pids-limit <n>            Max processes/threads in the sandbox (Default: 256)
       --memory <size>             Container memory limit, e.g. 512m or 2g (Default: 1g)
@@ -354,6 +355,7 @@ type runConfig struct {
 	network           string
 	envs              []string
 	envFiles          []string
+	secrets           []string
 	entrypoint        string
 	pidsLimit         string
 	memory            string
@@ -399,6 +401,7 @@ type policyFile struct {
 	ImageDigest       string   `json:"image_digest"`
 	AuditLog          string   `json:"audit_log"`
 	Env               []string `json:"env"`
+	Secrets           []string `json:"secrets"`
 	AllowTools        []string `json:"allow_tools"`
 	DenyTools         []string `json:"deny_tools"`
 	ApproveTools      []string `json:"approve_tools"`
@@ -421,6 +424,48 @@ func isValidImageDigest(digest string) bool {
 		return false
 	}
 	return true
+}
+
+func parseSecretArg(value string) (string, string, error) {
+	key, path, ok := strings.Cut(value, "=")
+	if !ok || key == "" || path == "" {
+		return "", "", fmt.Errorf("secret must be KEY=HOSTPATH (got %q)", value)
+	}
+	if !isSecretKey(key) {
+		return "", "", fmt.Errorf("invalid secret key %q", key)
+	}
+	if strings.ContainsAny(path, ",\r\n") {
+		return "", "", fmt.Errorf("secret path must not contain commas or newlines")
+	}
+	return key, path, nil
+}
+
+func isSecretKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i, r := range key {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func normalizeSecrets(secrets []string, baseDir string) ([]string, error) {
+	normalized := make([]string, 0, len(secrets))
+	for _, spec := range secrets {
+		key, path, err := parseSecretArg(spec)
+		if err != nil {
+			return nil, err
+		}
+		if baseDir != "" && !filepath.IsAbs(path) {
+			path = filepath.Join(baseDir, path)
+		}
+		normalized = append(normalized, key+"="+path)
+	}
+	return normalized, nil
 }
 
 func validateToolList(label string, tools []string) error {
@@ -472,6 +517,11 @@ func readPolicyFile(path string) (*policyFile, error) {
 			return nil, fmt.Errorf("invalid policy file %s: env entry must be KEY=VALUE (got %q)", path, env)
 		}
 	}
+	normalized, err := normalizeSecrets(pf.Secrets, filepath.Dir(path))
+	if err != nil {
+		return nil, fmt.Errorf("invalid policy file %s: %w", path, err)
+	}
+	pf.Secrets = normalized
 	if err := validateToolList("policy "+path, append(append([]string{}, pf.AllowTools...), append(pf.DenyTools, pf.ApproveTools...)...)); err != nil {
 		return nil, err
 	}
@@ -519,6 +569,9 @@ func scanSetFlags(args []string) map[string]bool {
 			i++
 		case "--env-file":
 			set["env_file"] = true
+			i++
+		case "--secret":
+			set["secrets"] = true
 			i++
 		case "--entrypoint":
 			set["entrypoint"] = true
@@ -670,6 +723,15 @@ parseLoop:
 				return runConfig{}, fmt.Errorf("error: env-file path must not be empty")
 			}
 			cfg.envFiles = append(cfg.envFiles, runArgs[i+1])
+			i++
+		case "--secret":
+			if i+1 >= len(runArgs) {
+				return runConfig{}, fmt.Errorf("error: secret requires an argument")
+			}
+			if _, _, err := parseSecretArg(runArgs[i+1]); err != nil {
+				return runConfig{}, fmt.Errorf("error: %v", err)
+			}
+			cfg.secrets = append(cfg.secrets, runArgs[i+1])
 			i++
 		case "--entrypoint":
 			if i+1 >= len(runArgs) {
@@ -868,6 +930,25 @@ parseLoop:
 	if pf != nil && len(pf.Env) > 0 {
 		cfg.envs = append(append([]string{}, pf.Env...), cfg.envs...)
 	}
+	if pf != nil && len(pf.Secrets) > 0 {
+		if len(cfg.secrets) == 0 {
+			cfg.secrets = append([]string{}, pf.Secrets...)
+		} else {
+			cliKeys := map[string]bool{}
+			for _, spec := range cfg.secrets {
+				key, _, _ := strings.Cut(spec, "=")
+				cliKeys[key] = true
+			}
+			merged := make([]string, 0, len(pf.Secrets)+len(cfg.secrets))
+			for _, spec := range pf.Secrets {
+				key, _, _ := strings.Cut(spec, "=")
+				if !cliKeys[key] {
+					merged = append(merged, spec)
+				}
+			}
+			cfg.secrets = append(merged, cfg.secrets...)
+		}
+	}
 	if (len(cfg.approveTools) > 0) != (cfg.approvalHook != "") {
 		return runConfig{}, fmt.Errorf("error: approve-tools and approval-hook must be set together")
 	}
@@ -896,7 +977,7 @@ func readEnvFile(path string) ([]string, error) {
 	return envs, nil
 }
 
-func dockerRunArgs(server string, cfg runConfig, imageName, workspaceMount string) []string {
+func dockerRunArgs(server string, cfg runConfig, imageName, workspaceMount string, extraMounts ...string) []string {
 	args := []string{
 		"run", "--rm", "-i",
 		"--init",
@@ -924,6 +1005,9 @@ func dockerRunArgs(server string, cfg runConfig, imageName, workspaceMount strin
 
 	if workspaceMount != "" {
 		args = append(args, "--mount", workspaceMount)
+	}
+	for _, mount := range extraMounts {
+		args = append(args, "--mount", mount)
 	}
 
 	for _, env := range cfg.envs {
@@ -1234,7 +1318,35 @@ func cmdRun(server string, runArgs []string) error {
 		}
 	}
 
-	dockerArgs := dockerRunArgs(server, cfg, localImageName(server), workspaceMount)
+	var secretMounts []string
+	var secretKeys []string
+	for _, spec := range cfg.secrets {
+		key, hostPath, err := parseSecretArg(spec)
+		if err != nil {
+			return err
+		}
+		absPath, err := filepath.Abs(hostPath)
+		if err != nil {
+			return fmt.Errorf("failed to resolve secret path for %s: %w", key, err)
+		}
+		if strings.Contains(absPath, ",") {
+			return fmt.Errorf("secret path for %s must not contain commas", key)
+		}
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return fmt.Errorf("secret %s: %w", key, err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("secret %s: path must be a regular file", key)
+		}
+		target := "/run/secrets/" + key
+		secretMounts = append(secretMounts, fmt.Sprintf("type=bind,source=%s,target=%s,readonly", absPath, target))
+		cfg.envs = append(cfg.envs, key+"_FILE="+target)
+		secretKeys = append(secretKeys, key)
+	}
+	sort.Strings(secretKeys)
+
+	dockerArgs := dockerRunArgs(server, cfg, localImageName(server), workspaceMount, secretMounts...)
 	policy := newToolPolicy(server, cfg)
 	auditPath := resolveAuditLogPath(cfg.auditLog)
 	started := time.Now()
@@ -1255,6 +1367,7 @@ func cmdRun(server string, runArgs []string) error {
 			Runtime:           cfg.runtime,
 			Image:             localImageName(server),
 			ImageDigest:       cfg.imageDigest,
+			SecretKeys:        secretKeys,
 			AllowTools:        cfg.allowTools,
 			DenyTools:         cfg.denyTools,
 			ApproveTools:      cfg.approveTools,
@@ -1318,6 +1431,7 @@ type auditEvent struct {
 	Runtime           string   `json:"runtime,omitempty"`
 	Image             string   `json:"image,omitempty"`
 	ImageDigest       string   `json:"image_digest,omitempty"`
+	SecretKeys        []string `json:"secret_keys,omitempty"`
 	AllowTools        []string `json:"allow_tools,omitempty"`
 	DenyTools         []string `json:"deny_tools,omitempty"`
 	ApproveTools      []string `json:"approve_tools,omitempty"`
@@ -1458,6 +1572,11 @@ func cmdDoctor() error {
 			fmt.Printf("  %s: ok (%s)\n", engine, strings.TrimSpace(string(versionOut)))
 		} else {
 			fmt.Printf("  %s: ok\n", engine)
+		}
+		if runtimesOut, err := exec.Command(engine, "info", "--format", "{{range $k,$v := .Runtimes}}{{$k}} {{end}}").Output(); err == nil {
+			if runtimes := strings.Fields(string(runtimesOut)); len(runtimes) > 0 {
+				fmt.Printf("  runtimes: %s\n", strings.Join(runtimes, ", "))
+			}
 		}
 	} else {
 		fmt.Printf("  %s: unavailable\n", engine)
@@ -1794,6 +1913,7 @@ type composeServer struct {
 	WorkspaceReadonly *bool    `json:"workspace_readonly"`
 	Network           string   `json:"network"`
 	Env               []string `json:"env"`
+	Secrets           []string `json:"secrets"`
 	PidsLimit         string   `json:"pids_limit"`
 	Memory            string   `json:"memory"`
 	CPUs              string   `json:"cpus"`
@@ -1874,6 +1994,11 @@ func readComposeSpec(path string) (*composeSpec, error) {
 				return nil, fmt.Errorf("invalid spec file %s: server %q env entry must be KEY=VALUE", path, alias)
 			}
 		}
+		normalizedSecrets, err := normalizeSecrets(srv.Secrets, baseDir)
+		if err != nil {
+			return nil, fmt.Errorf("invalid spec file %s: server %q: %w", path, alias, err)
+		}
+		srv.Secrets = normalizedSecrets
 		if err := validateToolList("spec "+path+" server "+alias, append(append([]string{}, srv.AllowTools...), append(append([]string{}, srv.DenyTools...), srv.ApproveTools...)...)); err != nil {
 			return nil, err
 		}
@@ -1882,8 +2007,8 @@ func readComposeSpec(path string) (*composeSpec, error) {
 		}
 		if srv.Workspace != "" && !filepath.IsAbs(srv.Workspace) {
 			srv.Workspace = filepath.Join(baseDir, srv.Workspace)
-			spec.Servers[alias] = srv
 		}
+		spec.Servers[alias] = srv
 	}
 	return &spec, nil
 }
@@ -1904,6 +2029,9 @@ func composeServerArgs(srv composeServer) []string {
 	}
 	for _, env := range srv.Env {
 		args = append(args, "--env", env)
+	}
+	for _, secret := range srv.Secrets {
+		args = append(args, "--secret", secret)
 	}
 	if srv.PidsLimit != "" {
 		args = append(args, "--pids-limit", srv.PidsLimit)

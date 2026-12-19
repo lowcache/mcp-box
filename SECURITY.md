@@ -41,7 +41,8 @@ it does not replace the container isolation boundary.
 
 `MCP_BOX_ENGINE` selects an alternate compatible container CLI (for example
 `podman` for rootless setups). `--runtime` passes a container runtime name
-through (for example `runsc` when gVisor is installed).
+through (for example `runsc` when gVisor is installed, or a Kata/Firecracker
+runtime exposed by the engine); `mcp-box doctor` lists available runtimes.
 
 Image digest pinning (`--image-digest sha256:...`, `image_digest` in policy and
 spec files, or `mcp-box digest <server>` to inspect the local image id/repo
@@ -54,6 +55,11 @@ Documented caveats:
 - Environment variables passed with `-e` or `--env-file` are visible to the
   local Docker daemon (`docker inspect`). `--env-file` avoids putting values in
   shell history and process arguments, but is not a secret store.
+- `--secret KEY=HOSTPATH` (or `secrets` in policy/spec files) bind-mounts a host
+  file read-only at `/run/secrets/KEY` and sets `KEY_FILE=/run/secrets/KEY`; the
+  secret value is not placed in container environment metadata, but the host path
+  is visible in Docker mount metadata and the file is readable by the sandboxed
+  process that receives `KEY_FILE`.
 - A compromised Docker daemon or host kernel is outside the model.
 - The local audit log records launch metadata (server, profile, network, workspace,
   limits, runtime, exit code, duration); it does not record environment values.
@@ -66,7 +72,10 @@ Documented caveats:
 Release checksums and container images are signed keylessly via Sigstore
 cosign and GitHub OIDC. A release publishes `mcp-box_<version>_checksums.txt`
 plus `.sig` and `.pem` assets, SBOMs for each binary, and GitHub build-provenance
-attestations.
+attestations. Image publishing also attaches
+`mcp-box_<version>_image_digests.json` (plus `.sig`/`.pem`) mapping each server
+to its published manifest digest; use those digests with `--image-digest` or the
+`image_digest` policy/spec field for reproducible pinning.
 
 Verify a downloaded checksum file:
 

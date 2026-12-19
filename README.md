@@ -150,22 +150,23 @@ mcp-box config sqlite
 
 Delivered:
 - **`ps` / `inspect` / `logs`** for live sandbox inspection (containers are labeled `mcp-box.managed=true`)
-- **`doctor`** for Docker/Nix/cosign/local-image diagnostics
+- **`doctor`** for engine/Nix/cosign/local-image/runtime diagnostics
 - **`prune`** with dry-run default and `--force` to remove old local image tags
-- **Multi-server spec configs** (`config --spec`), image digest pinning (`digest` + `--image-digest`), and a checksum-verifying install script
+- **Multi-server spec configs** (`config --spec`), image digest pinning (`digest` + `--image-digest`), signed per-version image digest manifests, and a checksum-verifying install script
 - **`git` curated sandbox** with read-only inspection tools (in addition to sqlite, shell, filesystem, fetch)
 - **Signed releases and images**: keyless cosign signatures, SBOMs, build provenance, and `mcp-box verify <server>`
 - **Fetch SSRF guard** for the default networked profile
-- **Policy profiles** (`readonly`, `dev`, `trusted`, `internet-off`, `internet-on`), strict JSON policy files, read-only workspaces, and optional `--runtime` passthrough
+- **Policy profiles** (`readonly`, `dev`, `trusted`, `internet-off`, `internet-on`), strict JSON policy files, read-only workspaces, and optional `--runtime` passthrough (list runtimes with `doctor`)
 - **Tool policy proxy**: `allow_tools` / `deny_tools` filtering and `approve_tools` with an external approval hook
+- **File-based secrets**: `--secret KEY=HOSTPATH` mounts a host file read-only at `/run/secrets/KEY` and sets `KEY_FILE` (value not placed in container env metadata)
 - **Append-only JSONL audit log** with `mcp-box audit [--tail N]`
 - **Rootless engine override** via `MCP_BOX_ENGINE` (e.g. `podman`)
+- **Windows cross-compiled release assets** (`mcp-box-windows-{amd64,arm64}.exe` from the next tagged release)
 
 Planned:
-- **Embedded per-version image digest manifests** (release-published digests)
-- **Secrets injection** without exposing values in Docker environment metadata
-- **Optional microVM backend** for hostile workloads
-- **Published Windows release assets** (CLI cross-compiles today; WSL recommended for containers)
+- **Embedded per-version digest verification in the CLI** (signed digest manifests are now published per release)
+- **Dedicated microVM backend** (runtime passthrough such as gVisor/Kata is available today)
+- **Secret rotation/redaction tooling** beyond read-only file mounts
 
 ---
 
@@ -230,7 +231,7 @@ For systems that only have Docker installed:
    ```
 2. **Verify the release** (recommended): release checksums are signed keylessly with cosign; see [SECURITY.md](SECURITY.md) for the verification commands and SBOM/provenance assets.
 *On first execution, `mcp-box` will automatically detect the absence of Nix and pull the pre-built OCI images from `ghcr.io/lowcache` into your local Docker daemon.*
-*Windows users can run the Linux binary through WSL or build the CLI from source (`GOOS=windows go build`); the CLI has platform-specific UID mapping support.*
+*Windows binaries are cross-compiled for amd64/arm64 (`mcp-box-windows-<arch>.exe`); run them with Docker Desktop or use the Linux binary under WSL for Linux containers. The CLI has platform-specific UID mapping support.*
 
 ### Option B: From Source via Nix Flake (Nix/NixOS)
 For systems running Nix/NixOS:
@@ -283,7 +284,7 @@ You can launch any server interactively to test its behavior and tools:
 ```bash
 ./mcp-box run sqlite --workspace /tmp/sandbox-db -- --db /workspace/test.db
 ```
-Run options: `--profile <name>`, `--policy <path>`, `--workspace <path>`, `--workspace-readonly`, `--network <none|bridge>` (default `none`; `fetch` defaults to `bridge`), `--env KEY=VALUE`, `--env-file <path>`, `--entrypoint <cmd>`, `--pids-limit <n>` (default 256), `--memory <size>` (default 1g), `--cpus <n>` (default 2), `--runtime <name>`, `--audit-log <path|off>`, `--allow-tools <a,b>`, `--deny-tools <a,b>`, `--approve-tools <a,b>`, `--approval-hook <cmd>`. `--env-file` accepts `KEY=VALUE` lines and `#` comments; values are still visible to the local Docker daemon via `docker inspect`.
+Run options: `--profile <name>`, `--policy <path>`, `--workspace <path>`, `--workspace-readonly`, `--network <none|bridge>` (default `none`; `fetch` defaults to `bridge`), `--env KEY=VALUE`, `--env-file <path>`, `--secret KEY=HOSTPATH`, `--entrypoint <cmd>`, `--pids-limit <n>` (default 256), `--memory <size>` (default 1g), `--cpus <n>` (default 2), `--runtime <name>`, `--audit-log <path|off>`, `--allow-tools <a,b>`, `--deny-tools <a,b>`, `--approve-tools <a,b>`, `--approval-hook <cmd>`. `--env-file` accepts `KEY=VALUE` lines and `#` comments; values are still visible to the local Docker daemon via `docker inspect`.
 
 `MCP_BOX_ENGINE=podman` selects a compatible container CLI (default `docker`), enabling rootless Podman setups.
 
@@ -297,7 +298,7 @@ Run options: `--profile <name>`, `--policy <path>`, `--workspace <path>`, `--wor
 | `internet-off` | `none` | read-write |
 | `internet-on` | `bridge` | read-write |
 
-An explicit `--network` overrides the profile's network; `--workspace-readonly` sets a read-only mount independently. `--runtime` passes a Docker runtime (for example `runsc` when gVisor is installed).
+An explicit `--network` overrides the profile's network; `--workspace-readonly` sets a read-only mount independently. `--runtime` passes a Docker runtime (for example `runsc` when gVisor is installed); `mcp-box doctor` lists the runtimes available to the current engine.
 
 `--policy <path>` loads a strict JSON policy file (unknown fields are rejected). Precedence is CLI flags > policy file > profile > defaults. Relative `workspace` paths resolve against the policy file's directory.
 
@@ -313,6 +314,7 @@ An explicit `--network` overrides the profile's network; `--workspace-readonly` 
   "runtime": "runc",
   "audit_log": "off",
   "env": ["APP_ENV=prod"],
+  "secrets": ["API_KEY=./secrets/api.key"],
   "allow_tools": ["run_command"],
   "deny_tools": ["delete_file"],
   "approve_tools": ["run_command"],
@@ -344,7 +346,7 @@ Rebuild locally with Nix, or explicitly refresh the published image:
 ./mcp-box prune           # dry run; add --force to remove stale local tags
 ```
 
-Release checksums, SBOMs (`.spdx.json`), build-provenance attestations, and cosign signature/certificate assets are attached to each GitHub release. See `SECURITY.md` for verification commands.
+Release checksums, SBOMs (`.spdx.json`), build-provenance attestations, signed image digest manifests (`mcp-box_<version>_image_digests.json`), and cosign signature/certificate assets are attached to each GitHub release. See `SECURITY.md` for verification commands.
 
 ### 5. Integration with AI Clients
 

@@ -756,6 +756,56 @@ func TestComposeSpecAndConfig(t *testing.T) {
 	}
 }
 
+func TestParseRunArgsSecrets(t *testing.T) {
+	cfg, err := parseRunArgs("shell", []string{"--secret", "API_KEY=/tmp/key"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.secrets, []string{"API_KEY=/tmp/key"}) {
+		t.Errorf("secrets = %v", cfg.secrets)
+	}
+	for _, bad := range []string{"NOEQ", "=value", "BAD-KEY=/tmp/key", "API_KEY=", "API_KEY=/tmp/a,b", "1BAD=/tmp/key"} {
+		if _, err := parseRunArgs("shell", []string{"--secret", bad}); err == nil {
+			t.Errorf("secret %q expected error", bad)
+		}
+	}
+
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	if err := os.WriteFile(policyPath, []byte(`{"secrets":["API_KEY=local.key","OTHER=/abs/other"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = parseRunArgs("shell", []string{"--policy", policyPath})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"API_KEY=" + filepath.Join(dir, "local.key"), "OTHER=/abs/other"}
+	if !reflect.DeepEqual(cfg.secrets, want) {
+		t.Errorf("policy secrets = %v, want %v", cfg.secrets, want)
+	}
+	cfg, err = parseRunArgs("shell", []string{"--policy", policyPath, "--secret", "API_KEY=/cli/key"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.secrets, []string{"OTHER=/abs/other", "API_KEY=/cli/key"}) {
+		t.Errorf("merged secrets = %v", cfg.secrets)
+	}
+
+	specDir := t.TempDir()
+	specPath := filepath.Join(specDir, "spec.json")
+	if err := os.WriteFile(specPath, []byte(`{"servers":{"a":{"type":"shell","secrets":["API_KEY=local.key"]}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := readComposeSpec(specPath)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	args := strings.Join(composeServerArgs(spec.Servers["a"]), " ")
+	if !strings.Contains(args, "--secret API_KEY="+filepath.Join(specDir, "local.key")) {
+		t.Errorf("compose args missing normalized secret: %s", args)
+	}
+}
+
 func TestToolPolicyFilterAndMessages(t *testing.T) {
 	cfg, err := parseRunArgs("shell", []string{
 		"--allow-tools", "run_command,list_tables",

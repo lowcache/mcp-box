@@ -198,6 +198,15 @@ for s in "${servers[@]}"; do
       FAILED=1
       continue
     fi
+    secret_dir=$(mktemp -d)
+    WORKSPACES+=("$secret_dir")
+    printf 's3cr3t\n' > "$secret_dir/API_KEY"
+    secret_out="$(./mcp-box run shell --secret API_KEY="$secret_dir/API_KEY" --entrypoint bash -- -c 'cat "$API_KEY_FILE"; env | grep -q s3cr3t && echo leaked || true' 2>/dev/null)"
+    if [ "$secret_out" != "s3cr3t" ]; then
+      echo "FAIL $s: secret mount check failed (got: $secret_out)"
+      FAILED=1
+      continue
+    fi
 
     ./mcp-box run shell --entrypoint sleep -- 30 >/dev/null 2>&1 &
     bg_pid=$!

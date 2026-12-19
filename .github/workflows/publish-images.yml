@@ -29,7 +29,7 @@ on:
         default: '1.1.0'
 
 permissions:
-  contents: read
+  contents: write
   packages: write
   id-token: write
 
@@ -146,15 +146,41 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Sign published images (keyless)
+      - name: Sign published images and publish signed digest manifest
         env:
           VERSION: ${{ needs.prep.outputs.version }}
           OWNER: ${{ needs.prep.outputs.owner }}
         run: |
           set -euo pipefail
+          mkdir -p dist
+          : > dist/digests.txt
           for server in $SERVERS; do
             repo="ghcr.io/${OWNER}/mcp-box-${server}"
             digest="$(docker buildx imagetools inspect "${repo}:${VERSION}" --format '{{.Manifest.Digest}}')"
             echo "Signing ${repo}@${digest}"
             cosign sign --yes "${repo}@${digest}"
+            echo "${server} ${digest}" >> dist/digests.txt
           done
+          manifest="dist/mcp-box_${VERSION}_image_digests.json"
+          jq -n --arg version "$VERSION" --arg owner "$OWNER" --rawfile digests dist/digests.txt '
+            ($digests | split("\n") | map(select(length > 0) | split(" ")) | map({key: .[0], value: .[1]}) | from_entries) as $d |
+            {version: $version, images: ($d | with_entries(.value = {ref: "ghcr.io/\($owner)/mcp-box-\(.key):\($version)", digest: .value}))}
+          ' > "$manifest"
+          cosign sign-blob --yes \
+            --output-signature "${manifest}.sig" \
+            --output-certificate "${manifest}.pem" \
+            "$manifest"
+
+      - name: Upload signed digest manifest to release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prep.outputs.version }}
+        run: |
+          set -euo pipefail
+          manifest="dist/mcp-box_${VERSION}_image_digests.json"
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            gh release upload "v${VERSION}" \
+              "$manifest" "${manifest}.sig" "${manifest}.pem" --clobber
+          else
+            echo "No GitHub release for v${VERSION}; skipping digest manifest upload."
+          fi

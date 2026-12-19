@@ -12,12 +12,13 @@ builds:
     goos:
       - linux
       - darwin
+      - windows
     goarch:
       - amd64
       - arm64
-    main: ./main.go
+    main: .
     binary: mcp-box
 
 archives:
-  - format: binary
+  - formats: [binary]
     name_template: "{{ .ProjectName }}-{{ .Os }}-{{ .Arch }}"
